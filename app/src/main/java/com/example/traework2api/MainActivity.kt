@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -203,6 +204,20 @@ class MainActivity : Activity() {
     }
 
     /**
+     * 自动检查是否已经触发过（防止一次启动弹两遍）。
+     * 手动点「检查更新」不受它限制；自动检查失败时会复位 —— 否则一次断网就把提醒永久静音了。
+     */
+    private var updatePromptShown = false
+
+    /**
+     * 当前显示中的更新弹窗。
+     *
+     * 为什么需要：启动自动检查与手动点击可能**前后脚**各弹一次，
+     * 两个叠在一起时用户点「暂不更新」只关掉上面那个，下面还留着一个 —— 看起来像按钮失灵。
+     */
+    private var updateDialog: AlertDialog? = null
+
+    /**
      * 外观偏好比任何控件都早一步生效：先把「亮/暗」落到 uiMode，
      * 这样 `values-night` 资源、平台对话框、光标颜色都跟着用户的选择走。
      */
@@ -253,6 +268,8 @@ class MainActivity : Activity() {
         Gateway.selfCheck(this)
         // 保活页的 ROM 识别自检：SystemProperties 是隐藏 API（靠反射），读不到也不能崩。
         KeepAlive.selfCheck()
+        // 版本比较自检：0.4.100 不能被判成比 0.4.42 旧，否则有新版本也永远不提示。
+        UpdateChecker.selfCheck()
 
         // 积分监测回调（监测器在主线程 post）。这里只改文字或整页重绘，
         // 绝不在此做网络/持锁操作 —— 它运行在 UI 线程上。
@@ -270,6 +287,10 @@ class MainActivity : Activity() {
         // 把 CreditMonitor 的磁盘余额快照装进内存：网关这次没起来/还没起时，
         // 账号列表也要能显示上次查到的积分。幂等，重复调无害。
         runCatching { CreditMonitor.prime(this) }
+
+        // 启动检查更新：延迟 3 秒，避开首屏构建；失败静默，不打扰用户。
+        // 用 decorView 而不是某个子 View：它一定 attached，不会因为页面切换被回收掉。
+        window.decorView.postDelayed({ checkUpdate(auto = true) }, 3_000L)
 
         // 外壳：柔光底铺满整屏（对应设计稿 body 的 radial-gradient），全部层叠在它上面。
         val root = FrameLayout(this).apply { fitsSystemWindows = true }
@@ -470,8 +491,11 @@ class MainActivity : Activity() {
         if (s.metas.isEmpty()) return "还没有账号"
         val cur = s.byUid(s.activeUid)
         val curLabel = cur?.nickname?.ifBlank { null } ?: cur?.uid
-        return if (curLabel == null) "共 ${s.metas.size} 个 · 未选定"
+        val base = if (curLabel == null) "共 ${s.metas.size} 个 · 未选定"
         else "共 ${s.metas.size} 个 · 当前 $curLabel"
+        // 「临期优先」是换号策略的名字：开着自动换号时点名，关了就不画 —— 不然会有
+        // 一枚永远不变的标签占着副标题。
+        return if (CreditMonitor.isAutoSwitchEnabled(this)) "$base · 临期优先" else base
     }
 
     /** 导航代次：每次换页自增，过期的那次 post 直接放弃（快速连切只认最后一页）。 */
@@ -905,10 +929,12 @@ class MainActivity : Activity() {
                             Tokens.TEXT_MD, true))
                         val sub = buildString {
                             append(regionLabel(cred?.region ?: activeMeta?.region ?: TraeRegion.CN))
-                            if (cred?.uid?.isNotBlank() == true) append(" · UID ${cred.uid}")
                             cred?.expiresAt?.takeIf { it > 0 }?.let {
                                 append(" · Token ${tokenShortLabel(it)}")
                             }
+                            // UID 单独一行。这一列宽度只够两行，靠自动折行会把「 · 」掰到
+                            // 上一行末尾，留一个孤零零的分隔符 —— 显式换行更干净。
+                            if (cred?.uid?.isNotBlank() == true) append("\nUID ${cred.uid}")
                         }
                         addView(captionText(sub).let { it.setPadding(0, dp(2), 0, 0); it })
                     }, weighted(start = 10))
@@ -936,6 +962,25 @@ class MainActivity : Activity() {
                     addView(TextAction(this@MainActivity, if (quotaLoading) "刷新中…" else "刷新") { refreshQuota() },
                         lp(-2, -2))
                 })
+                // 到期明细放在「可用积分」**下面**，三行说清三件事：
+                //   1. 临期是什么口径（7 天内到期的积分包）；
+                //   2. 最早那一笔：多少积分、还有几天几小时几分钟、具体时间；
+                //   3. 窗口内最晚那一笔的倒计时。
+                // 之前用 chip 一句话（「临期 751 · 其中 451 在 4 天后到期」）—— chip 装不下
+                // 口径和两个时间点，而且 751/451 没有单位，读不出是积分。
+                activeUid?.let { uid ->
+                    val e = CreditMonitor.expiryOf(uid)
+                    if (e != null && e.expiring > 0L && e.atMs > 0L) {
+                        val urgent = e.atMs - System.currentTimeMillis() <= 86_400_000L
+                        val tone = if (urgent) "error" else "warning"
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(text(creditExpiryTitle(e), Tokens.TEXT_XS, true, tone))
+                            addView(text(earliestExpiryLine(e), Tokens.TEXT_XS, false, "on_surface_variant")
+                                .apply { setPadding(0, dp(2), 0, 0) })
+                        }, top(Tokens.SPACE_2))
+                    }
+                }
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1074,7 +1119,7 @@ class MainActivity : Activity() {
     /** 账号列表区：筛选 chip 行 + 一张卡装全部账号行（滚动限高，账号多也不撑长页面）。 */
     /** 账号排序模式（**UI 偏好**，存 prefs 的 `account_sort_mode`，不进 AccountMeta）。 */
     private enum class AccountSort(val label: String) {
-        RECENT("最近使用"), CREATED("添加时间"), CUSTOM("自定义顺序")
+        RECENT("最近使用"), EXPIRY("积分临期"), CREATED("添加时间"), CUSTOM("自定义顺序")
     }
 
     private fun sortMode(): AccountSort {
@@ -1103,6 +1148,10 @@ class MainActivity : Activity() {
             AccountSort.CUSTOM -> base
             AccountSort.CREATED -> base.sortedByDescending { it.createdAt }
             AccountSort.RECENT -> base.sortedByDescending { it.lastUsedAt }
+            // 最近过期的排最前；没有到期读数（0/null）的排最后，且彼此保持原顺序。
+            AccountSort.EXPIRY -> base.sortedWith(
+                compareBy { CreditMonitor.expiryOf(it.uid)?.atMs?.takeIf { t -> t > 0L } ?: Long.MAX_VALUE }
+            )
         }
         val (pinned, normal) = sorted.partition { it.pinned }
         return pinned + normal
@@ -1121,7 +1170,11 @@ class MainActivity : Activity() {
         addView(captionText("存储写入失败，本次改动可能未保存。为避免数据错乱，账号相关修改已暂停；请清理存储空间后重启 App 恢复。"), top(6))
     }
 
-    /** 可切换账号行的副标题：区域 · 积分 · 置顶/到期提示。 */
+    /**
+     * 可切换账号行的副标题：区域 · 余额（多久之前）· 置顶/Token 提示。
+     *
+     * **不含临期额度**：临期是独立一行（[switchableExpiry]），拼在这里会把行尾顶出可视区。
+     */
     private fun switchableSubtitle(m: TraeAuthStore.AccountMeta): String = buildString {
         append(regionLabel(m.region))
         // 积分来自 CreditMonitor 的读数表（含磁盘快照），**不做保鲜期过滤**：
@@ -1146,13 +1199,82 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 读数距今多久（只用于列表副标题的括号提示）。 */
+    /**
+     * 账号行第二行：临期额度（`临期 900（2天）`）与配色。
+     *
+     * 返回 null = 7 天窗口外 / 没数据，整行不画 —— 不写"无临期"，那和"不知道"会被读混。
+     */
+    private fun switchableExpiry(m: TraeAuthStore.AccountMeta): Pair<String, String>? {
+        val e = CreditMonitor.expiryOf(m.uid) ?: return null
+        val short = expiryShort(e.atMs) ?: return null
+        val urgent = e.atMs - System.currentTimeMillis() <= 86_400_000L
+        return "临期 ${formatNumber(e.expiring)} 积分 · $short" to if (urgent) "error" else "warning"
+    }
+
+    /** 卡片第一行：「7 天内临期 683 积分」。 */
+    private fun creditExpiryTitle(e: CreditMonitor.Expiry): String =
+        "7 天内临期 ${formatNumber(e.expiring)} 积分"
+
+    /** 卡片第二行：「其中 283 积分最早于 3天7小时23分钟后到期」，不写具体日期。 */
+    private fun earliestExpiryLine(e: CreditMonitor.Expiry): String {
+        val amount = if (e.amount > 0L) "其中 ${formatNumber(e.amount)} 积分" else ""
+        return "$amount" + "最早于 ${countdownText(e.atMs)}后到期"
+    }
+
+    /** 精确倒计时：`4天3小时12分` / `3小时12分` / `12分` / `不到 1 分钟`。 */
+    private fun countdownText(atMs: Long): String {
+        val left = (atMs - System.currentTimeMillis()).coerceAtLeast(0L)
+        val days = left / 86_400_000L
+        val hours = (left % 86_400_000L) / 3_600_000L
+        val minutes = (left % 3_600_000L) / 60_000L
+        return when {
+            days > 0 -> "${days}天${hours}小时${minutes}分"
+            hours > 0 -> "${hours}小时${minutes}分"
+            minutes > 0 -> "${minutes}分"
+            else -> "不到 1 分钟"
+        }
+    }
+
+    /** 列表行用的紧凑倒计时：`2天2时` / `21小时`；超过 7 天或未知返回 null。 */
+    private fun expiryShort(atMs: Long): String? {
+        val left = atMs - System.currentTimeMillis()
+        if (left <= 0L || left > 7 * 86_400_000L) return null
+        // 天 + 时，比「向上取整天数」诚实：2.1 天写「3天」会让用户以为还有整三天。
+        val days = left / 86_400_000L
+        val hours = (left % 86_400_000L) / 3_600_000L
+        return if (days > 0) "${days}天${hours}时" else "${ceilHours(left)}小时"
+    }
+
+    /** 剩余毫秒 → 小时，**向上取整**（19.9 小时 = 20 小时）。 */
+    private fun ceilHours(leftMs: Long): Long = (leftMs + 3_599_999L) / 3_600_000L
+
+    /**
+     * 详情页「积分到期」一行：`7 天内将有 683 积分 · 最早 3天7小时23分后过期`。
+     *
+     * 读不到（从未刷新 / 上游没给 end_time）一律写「—」：写 0 或"无"会被读成
+     * "没有要过期的额度"，那和"不知道"是两件事。
+     */
+    private fun creditExpiryText(uid: String): String {
+        val e = CreditMonitor.expiryOf(uid) ?: return "—"
+        if (e.atMs <= 0L) return "—"
+        if (e.expiring <= 0L) return "7 天内无到期积分"
+        // 详情页 value 列只有 582px，整句必然折行。按语义断，而不是让系统把「到期」甩到第三行。
+        val amount = if (e.amount > 0L) "其中 ${formatNumber(e.amount)} 积分\n" else ""
+        return "7 天内临期 ${formatNumber(e.expiring)} 积分\n${amount}最早于 ${countdownText(e.atMs)}后到期"
+    }
+
+    /**
+     * 读数距今多久（只用于列表副标题的括号提示）。
+     *
+     * 带「更新」二字：光写「（45 分钟前）」会被读成"这个账号 45 分钟前发生了什么"，
+     * 实际意思是"这个余额是 45 分钟前查到的，之后没刷新过"。
+     */
     private fun agoLabel(atMs: Long): String {
         val minutes = (System.currentTimeMillis() - atMs) / 60_000L
         return when {
-            minutes < 1 -> "刚刚"
-            minutes < 60 -> "${minutes} 分钟前"
-            else -> "${minutes / 60} 小时前"
+            minutes < 1 -> "刚刚更新"
+            minutes < 60 -> "${minutes} 分钟前更新"
+            else -> "${minutes / 60} 小时前更新"
         }
     }
 
@@ -1221,6 +1343,7 @@ class MainActivity : Activity() {
                         moveDown = if (canMove) ({ moveAccountBy(m, +1, visibleUids) }) else null,
                     )
                 }
+                val expiry = switchableExpiry(m)
                 val row = ListRow.account(
                     this@MainActivity,
                     avatarInitial(m.nickname.ifBlank { m.uid }),
@@ -1228,6 +1351,8 @@ class MainActivity : Activity() {
                     switchableSubtitle(m),
                     active = false,
                     trailing = more,
+                    expiry = expiry?.first,
+                    expiryTone = expiry?.second,
                 ) { doSwitchAccount(m) }
                 row.tag = m.uid
                 row.setOnLongClickListener {
@@ -2004,6 +2129,8 @@ class MainActivity : Activity() {
             addView(text("应用说明", Tokens.TEXT_MD, true))
             addView(captionText("本应用针对 Trae 当前协议的个人学习自用适配，不保证长期兼容，不代表官方支持。"), top(6))
             addView(labelValue("版本", versionName), top(Tokens.SPACE_3))
+            // 手动检查更新：自动检查受「不再提示」约束，用户主动点进来必须能看到结果。
+            addView(ghostBtn("检查更新", full = true) { checkUpdate(auto = false) }, top(Tokens.SPACE_3))
         })
         addView(glassCard(GlassCard.Tone.SOFT, topMargin = Tokens.CARD_GAP) {
             addView(text("版权与免责声明", Tokens.TEXT_MD, true))
@@ -2202,9 +2329,10 @@ class MainActivity : Activity() {
             addView(labelValue("区域", "${regionLabel(meta.region)}（${meta.region.id.uppercase()}）"), top(6))
             addView(labelValue("积分", (balance?.let { formatNumber(it) } ?: "—") +
                 (if (checkinLabel != "—" && balance != null) " · $checkinLabel +100" else "")), top(6))
+            addView(labelValue("积分到期", creditExpiryText(meta.uid)), top(6))
             addView(labelValue("Token", tokenRenewLabel(meta.expiresAt), colorValue =
                 if (meta.expiresAt > 0 && tokenRenewLabel(meta.expiresAt) == "有效") "success" else null), top(6))
-            addView(labelValue("到期", formatExp(meta.expiresAt), monoValue = true), top(6))
+            addView(labelValue("Token 到期", formatExp(meta.expiresAt), monoValue = true), top(6))
             addView(labelValue("存储", "AndroidKeyStore 加密"), top(6))
         })
 
@@ -2273,7 +2401,7 @@ class MainActivity : Activity() {
         addView(sectionRow("积分监测 · 自动换号", 0))
         addView(glassCard(topMargin = 0) {
             val autoOn = CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
-            addView(toggleRow("自动换号", "余额低于阈值时切到余额最多的国服账号", autoOn) {
+            addView(toggleRow("自动换号", "余额低于阈值时，优先切到积分快到期的国服账号", autoOn) {
                 val next = !CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
                 CreditMonitor.setAutoSwitchEnabled(this@MainActivity, next)
                 toast(if (next) "自动换号已开启" else "自动换号已关闭")
@@ -2440,6 +2568,140 @@ class MainActivity : Activity() {
         Motion.applyDialogMotion(dlg)
         dlg.show()
         return dlg
+    }
+
+    /**
+     * 检查更新（方案 C：只检查 + 跳转，不下载不安装）。
+     *
+     * @param auto true = 启动时自动检查：失败静默、无新版不打扰、同一进程只触发一次；
+     *             false = 用户点「检查更新」：三种结果都必须有人话反馈。
+     *
+     * 网络必须在子线程（[UpdateChecker.check] 是同步的）：弱网下在主线程发请求会冻住首屏。
+     */
+    private fun checkUpdate(auto: Boolean) {
+        if (auto) {
+            if (updatePromptShown) return
+            updatePromptShown = true
+        }
+        thread(name = "update-check") {
+            val info = UpdateChecker.check()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                when {
+                    info == null -> {
+                        if (auto) {
+                            updatePromptShown = false
+                        } else {
+                            toast("检查失败，可加 QQ 群 ${UpdateChecker.QQ_GROUP} 获取最新版")
+                        }
+                    }
+                    UpdateChecker.compareVersion(info.tag, versionName) > 0 -> {
+                        // 自动检查尊重「不再提示」；用户手动点进来则必须给他看，
+                        // 否则"点了按钮没反应"比不提示更糟。
+                        if (auto && UpdateChecker.isSkipped(this, info.tag)) {
+                            updatePromptShown = false
+                        } else {
+                            showUpdateDialog(info)
+                        }
+                    }
+                    else -> if (!auto) toast("已是最新版本 $versionName")
+                }
+            }
+        }
+    }
+
+    /**
+     * 更新弹窗：标题 + 右上「不再提示」（仅跳过此版本）→ 说明 → 2 个渠道按钮 → Star 提示 → 右下「暂不更新」。
+     *
+     * 为什么两个文字动作拆到对角：它们语义相反（跳过长期 / 只关这一次），
+     * 并排放等宽时用户容易点错，且「（仅跳过此版本）」在半个宽度里必然折行。
+     *
+     * 为什么不复用 [confirmDialog]：它是"标题 + 正文 + 两个按钮"的通用件；
+     * 这里要放 4 个可点区域 + 一行小字，塞进去会把它变成万能函数。
+     * 样式复用同一套原子（text / captionText / row / ghostBtn / glassButton / shape / Motion），观感一致。
+     */
+    private fun showUpdateDialog(info: UpdateChecker.Info) {
+        // 已有一个在显示时不再叠一层（自动检查 + 手动点击可能撞在一起）。
+        if (updateDialog?.isShowing == true) return
+        var dialog: AlertDialog? = null
+        val ver = info.tag.removePrefix("v")
+        // Release 正文是 Markdown：标题行（## / ###）在 3 行的额度里只会挤掉真正有用的内容，
+        // 所以先去掉标题行和符号，再截前 3 条。
+        val notes = info.notes.lines()
+            .map { it.trim().replace("**", "").replace("`", "") }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .map { it.removePrefix("- ").removePrefix("* ").trim() }
+            .filter { it.isNotEmpty() }
+            .take(3)
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD))
+            // 标题行：标题占满左侧，「不再提示」靠右上角。它是唯一的"长期"动作，
+            // 放角落既不抢主流程，也远离下面两个渠道按钮，避免误触。
+            addView(row {
+                addView(text("发现新版本 $ver", Tokens.TEXT_MD, true), weighted())
+                addView(TextAction(this@MainActivity, "不再提示（仅跳过此版本）") {
+                    UpdateChecker.markSkipped(this@MainActivity, info.tag)
+                    dialog?.dismiss()
+                    toast("已跳过 $ver，下个版本仍会提示")
+                }.apply {
+                    // 长文案不能跟标题同字号，否则标题被挤成两行。
+                    textSize = Tokens.TEXT_XS
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+            })
+            addView(captionText("当前 $versionName → 最新 $ver"), top(6))
+            if (notes.isNotEmpty()) {
+                addView(text(notes.joinToString("\n"), Tokens.TEXT_XS, false, "on_surface_variant"), top(8))
+            }
+            addView(row(8) {
+                addView(ghostBtn("加群下载") { dialog?.dismiss(); openQqGroup() }, weighted())
+                addView(glassButton("去 GitHub 更新", BtnStyle.PRIMARY, full = false) {
+                    dialog?.dismiss()
+                    openUrl(info.pageUrl)
+                }, weighted(start = 8))
+            }, top(18))
+            addView(captionText("如果觉得好用，欢迎在 GitHub 点个 Star ⭐ 支持一下"), top(14))
+            // 「暂不更新」沉到右下角：动作最轻（只是关窗），放最远，不容易误点。
+            addView(row {
+                addView(LinearLayout(this@MainActivity), weighted())
+                addView(TextAction(this@MainActivity, "暂不更新") { dialog?.dismiss() },
+                    LinearLayout.LayoutParams(-2, -2))
+            }, top(4))
+        }
+        val dlg = AlertDialog.Builder(this).setView(panel).create()
+        dialog = dlg
+        updateDialog = dlg
+        dlg.setOnDismissListener { updateDialog = null }
+        trackDialog(dlg)
+        // 窗口底换成当前风格的 surface + 统一圆角，与 confirmDialog 一致。
+        dlg.setOnShowListener { dlg.window?.setBackgroundDrawable(shape("surface", Tokens.RADIUS_CARD)) }
+        Motion.applyDialogMotion(dlg)
+        dlg.show()
+    }
+
+    /** 打开外部链接；没有浏览器时给出可手动复制的兜底，不静默失败。 */
+    private fun openUrl(url: String) {
+        val ok = runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.isSuccess
+        if (!ok) toast("没有可用的浏览器，请手动打开：$url")
+    }
+
+    /**
+     * 加 QQ 群（群文件里有 APK）。
+     *
+     * `mqqapi` 是 QQ 自己的 scheme，**没装 QQ / 版本不认**时必须有退路：
+     * 静默失败会让用户以为按钮坏了，所以复制群号 + toast 是最低保障。
+     * 另外 Manifest 里的 `<queries>` 不能省：Android 11+ 包可见性会让部分 ROM 直接拒绝隐式跳转。
+     */
+    private fun openQqGroup() {
+        val scheme = "mqqapi://card/show_pslcard?src_type=internal&version=1" +
+            "&uin=${UpdateChecker.QQ_GROUP}&card_type=group&source=qrcode"
+        val ok = runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(scheme))) }.isSuccess
+        if (ok) return
+        runCatching {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("QQ群", UpdateChecker.QQ_GROUP))
+        }
+        toast("已复制群号 ${UpdateChecker.QQ_GROUP}，请打开 QQ 搜索加群，在群文件里下载")
     }
 
     /**
@@ -3038,11 +3300,11 @@ class MainActivity : Activity() {
                 try {
                     val token = TraeAuthApi.validTokenForUid(this@MainActivity, meta.uid, 3600)
                     if (!token.isNullOrBlank()) {
-                        val v = TraeUpstream.fetchUsage(token, meta.uid, meta.region)
-                        if (v != null) {
-                            CreditMonitor.storeReading(this@MainActivity, meta.uid, v)
+                        val u = TraeUpstream.fetchUsageDetail(token, meta.uid, meta.region)
+                        if (u != null) {
+                            CreditMonitor.storeReading(this@MainActivity, meta.uid, u)
                             ok++
-                            if (meta.uid == activeUid) activeValue = v
+                            if (meta.uid == activeUid) activeValue = u.balance
                         }
                     }
                 } catch (t: Throwable) {
@@ -3091,10 +3353,10 @@ class MainActivity : Activity() {
             // runCatching 同 refreshModels：抛异常会让线程在复位前死掉，`quotaLoading`
             // 卡 true → 按钮永远「刷新中…」且不再响应点击。
             val pair = runCatching {
-                TraeUpstream.fetchUsage(cred.accessToken, cred.uid, cred.region) to
+                TraeUpstream.fetchUsageDetail(cred.accessToken, cred.uid, cred.region) to
                     TraeUpstream.fetchCheckin(cred.accessToken, cred.uid, cred.region)
             }.getOrNull()
-            val u = pair?.first
+            val usage = pair?.first
             val c = pair?.second
             runOnUiThread {
                 if (isFinishing || isDestroyed) { quotaLoading = false; return@runOnUiThread }
@@ -3107,12 +3369,12 @@ class MainActivity : Activity() {
                 }
                 // 拉失败时**保留旧值**（与 claimCheckin 一致）：网络抖一下就把已显示的
                 // 积分/签到状态擦回「—」是净损失，用户会以为数据丢了。
-                accountBalance = u ?: accountBalance
+                accountBalance = usage?.balance ?: accountBalance
                 accountCheckin = c ?: accountCheckin
                 quotaLoading = false
                 // [quiet] = 进账号页的自动拉取：用户只是点了个 Tab，不该被"已更新"打扰。
                 // 只有他真的点了「刷新」才需要回执。
-                if (!quiet) toast(if (u == null) "未获取到额度" else "已更新")
+                if (!quiet) toast(if (usage == null) "未获取到额度" else "已更新")
                 quotaApply?.invoke()
             }
         }
@@ -3160,7 +3422,7 @@ class MainActivity : Activity() {
                 } else {
                     val code = TraeUpstream.claimCheckin(cred.accessToken, cred.uid, cred.region)
                     // 签到后重查积分与状态：拿到最新余额，同时把按钮切成「今日已签到」
-                    val u = TraeUpstream.fetchUsage(cred.accessToken, cred.uid, cred.region)
+                    val u = TraeUpstream.fetchUsageDetail(cred.accessToken, cred.uid, cred.region)?.balance
                     val after = TraeUpstream.fetchCheckin(cred.accessToken, cred.uid, cred.region)
                     Triple(known, Triple(code, after, u), null)
                 }

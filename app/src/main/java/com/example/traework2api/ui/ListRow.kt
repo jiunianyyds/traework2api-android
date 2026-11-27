@@ -61,6 +61,14 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
          * @param initial 头像里的字（取名字首字；英文取首字母大写）
          * @param active 是否为当前使用中的账号（右侧显示 ✓ 而不是箭头）
          */
+        /**
+         * 账号行：头像 + 名字 + 副标题（区域 · 余额 · 多久之前）+ 可选的临期额度行 + 右侧「⋯」。
+         *
+         * @param expiry 第二行临期额度（`临期 900（2天）`）。null = 不在 7 天窗口内 / 读不到，
+         *   整行不画。单独一行而不是拼进 subtitle：行宽只够放一个四位数余额加一段括注，
+         *   拼一起会把临期那半句顶出可视区 —— 而它恰恰是最该被看见的信息。
+         * @param expiryTone 临期行的颜色（`warning` / `error`）。
+         */
         fun account(
             context: Context,
             initial: String,
@@ -69,6 +77,8 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
             active: Boolean,
             /** 右侧附加控件（账号页的「⋯」更多菜单）。null = 不显示。 */
             trailing: View? = null,
+            expiry: String? = null,
+            expiryTone: String? = null,
             onClick: (() -> Unit)?,
         ): ListRow = ListRow(context).apply {
             val body = glassRow(context) {
@@ -95,6 +105,18 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, Tokens.dimen(context, 1), 0, 0)
                     })
+                    if (expiry != null) {
+                        addView(TextView(context).apply {
+                            text = expiry
+                            textSize = Tokens.TEXT_XS
+                            setTextColor(Tokens.color(expiryTone ?: "on_surface_variant"))
+                            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                            includeFontPadding = false
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            setPadding(0, Tokens.dimen(context, 2), 0, 0)
+                        })
+                    }
                 }, glassWeight(Tokens.dimen(context, 12)))
 
                 // 右侧标记用图标，不是文字符号：`✓` / `›` 在不同字体下大小不一致，

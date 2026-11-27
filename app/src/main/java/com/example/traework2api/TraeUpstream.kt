@@ -43,6 +43,16 @@ object TraeUpstream {
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
     const val EP_ENT_USAGE = "/trae/api/v2/pay/ide_user_ent_usage"
 
+    /**
+     * 「快到期」的前瞻窗口：7 天。
+     *
+     * 不用 3 天：签到包是一天一个、到期日一天一天往后排（实测 33 个包里 26 个签到包
+     * 的`end_time`从 11-27 一路排到 12-27）。只看 3 天会把"再过 5 天就作废"的额度
+     * 判成没风险，那条"先花快过期的"规则就永远不触发。
+     */
+    private const val EXPIRY_WINDOW_MS = 7L * 24 * 3600 * 1000
+
+
     const val APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
     const val IDE_VERSION = TraeRegion.IDE_VERSION
     const val IDE_VERSION_CODE = "20260716"
@@ -308,13 +318,81 @@ object TraeUpstream {
      * 校验：`consumed_amount / total_amount` 与上游给的 `consumption_ratio` 逐位吻合
      * （1931.46 / 5100 = 0.37871764705882355），确认这两个字段就是"池内已用 / 池总量"。
      */
-    fun fetchUsage(tok: String, uid: String, region: TraeRegion = TraeRegion.current): Long? {
+    /** 余额，等价于 `fetchUsageDetail(...)?.balance`（老调用点不用改）。 */
+    fun fetchUsage(tok: String, uid: String, region: TraeRegion = TraeRegion.current): Long? =
+        fetchUsageDetail(tok, uid, region)?.balance
+
+    /**
+     * 一次用量读数：余额 + 最早到期 + 7 天内会作废的额度。
+     *
+     * `user_entitlement_pack_list` 是**逐包**的账（2026-11-26 用真账号 dump 过 33 个包）：
+     * `entitlement_base_info.end_time`（**秒**）+ `quota.credits_limit`（发放额）
+     * + `usage.credits_amount`（该包已用）。逐包剩余相加正好等于 `total_balance`，
+     * 与 `total_amount - consumed_amount` 同一个数，所以余额算法不动。
+     *
+     * 两个必须遵守的口径：
+     *  - **只认还有剩余的包**：已用完的包到期时间往往最早，算进去会把"最早到期"指到 0 额度。
+     *  - **Work 桶不算**：`available_endpoint=0` 是聊天能花的通用桶，`1` 是 Work 桶（本工程花不到）。
+     */
+    data class Usage(
+        val balance: Long,
+        /** 最早一笔还有余额的积分包到期时间（epoch ms，0 = 上游没给）。 */
+        val expiresAt: Long,
+        /** [expiresAt] 所在窗口（7 天）内会作废的额度合计。 */
+        val expiringSoon: Long,
+        /** 最早到期那一笔自己的剩余额度 —— 「其中 X 积分最早于…」的那个 X。 */
+        val soonestAmount: Long,
+    )
+
+    fun fetchUsageDetail(
+        tok: String,
+        uid: String,
+        region: TraeRegion = TraeRegion.current,
+    ): Usage? {
         val reg = region   // 批量签到按账号传区域；单账号调用不传=沿用全局（旧路径不变）
         if (!reg.canQueryQuota) return null
-        val sum = ug(tok, reg.ugHost + EP_ENT_USAGE, uid, reg)?.optJSONObject("usage_summary") ?: return null
+        val root = ug(tok, reg.ugHost + EP_ENT_USAGE, uid, reg) ?: return null
+        val sum = root.optJSONObject("usage_summary") ?: return null
         val total = sum.optDouble("total_amount", -1.0)
         if (total < 0) return null
-        return (total - sum.optDouble("consumed_amount", 0.0)).toLong()
+        val balance = (total - sum.optDouble("consumed_amount", 0.0)).toLong()
+
+        var soonest = 0L
+        var soonestAmount = 0.0
+        var expiring = 0.0
+        val now = System.currentTimeMillis()
+        val packs = root.optJSONArray("user_entitlement_pack_list")
+        if (packs != null) for (i in 0 until packs.length()) {
+            val pack = packs.optJSONObject(i) ?: continue
+            val base = pack.optJSONObject("entitlement_base_info") ?: continue
+            if (base.optInt("available_endpoint", 0) != 0) continue
+            val limit = base.optJSONObject("product_extra")?.optJSONObject("package_extra")
+                ?.optJSONObject("quota")?.optDouble("credits_limit", -1.0)
+                ?: base.optJSONObject("quota")?.optDouble("credits_limit", -1.0) ?: -1.0
+            if (limit <= 0) continue
+            val remain = limit - (pack.optJSONObject("usage")?.optDouble("credits_amount", 0.0) ?: 0.0)
+            if (remain <= 0) continue
+            val endMs = epochMs(base.optLong("end_time", 0L))
+            if (endMs <= now) continue
+            if (soonest == 0L || endMs < soonest) {
+                soonest = endMs
+                soonestAmount = remain
+            }
+            if (endMs - now <= EXPIRY_WINDOW_MS) {
+                expiring += remain
+            }
+        }
+        return Usage(balance, soonest, expiring.toLong(), soonestAmount.toLong())
+    }
+
+    /**
+     * 上游 epoch 归一到毫秒。实测 `end_time` 是**秒**（1796054399 = 2026-11-30）；
+     * 当毫秒读会落到 1970，于是"最早到期"永远是那个假日期。>1e12 视为上游改成了毫秒。
+     */
+    private fun epochMs(v: Long): Long = when {
+        v <= 0L -> 0L
+        v > 1_000_000_000_000L -> v
+        else -> v * 1000L
     }
 
     /**

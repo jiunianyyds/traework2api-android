@@ -22,6 +22,23 @@
     <!-- ⚠️ 刻意**没有** RECEIVE_BOOT_COMPLETED：用户要求"重启手机后必须自己打开 App 手动开"，
          所以不做开机自启。别"顺手"加上它和 BootReceiver。 -->
 
+    <!-- 检查更新要跳到 GitHub / QQ 群：Android 11+ 包可见性要求显式声明 scheme，
+         否则部分 ROM 会拒绝这些隐式跳转（表现就是"点了按钮没反应"）。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="mqqapi" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="mqq" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"

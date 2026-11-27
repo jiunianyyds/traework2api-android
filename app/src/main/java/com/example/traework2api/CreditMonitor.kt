@@ -10,7 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 积分监测：网关服务运行中，每 [TICK_MS]（30 秒）查一次**当前账号**的剩余积分；
- * 低于用户设定的阈值时，自动切到余额最高的另一个国服账号。
+ * 低于用户设定的阈值时，自动切到另一个国服账号 —— 优先挑**额度快到期的**
+ * （过了期就是 0，留着不如先花掉），到期信息打平时才比余额多少。见 [pickTarget]。
  *
  * ## 为什么是 30 秒而不是更短
  * [TraeUpstream.fetchUsage] 每次都是一次真实的上游往返（`/pay/ide_user_ent_usage`）。
@@ -78,7 +79,23 @@ object CreditMonitor {
     private const val DEFAULT_THRESHOLD = 5L
 
     /** 一次余额读数。只存**成功**读到的值，失败（null）不写，见 [balanceOf]。 */
-    private data class Reading(val value: Long, val atMs: Long)
+    private data class Reading(
+        val value: Long,
+        val atMs: Long,
+        val expiresAt: Long = 0L,
+        val expiring: Long = 0L,
+        /** 最早到期那一笔自己的剩余（「其中 X 积分」里的 X）。 */
+        val soonest: Long = 0L,
+    )
+
+    /**
+     * 到期概况，给 UI 用。
+     *
+     * @param atMs 最早到期 epoch ms（0 = 上游没给）
+     * @param amount 最早到期那一笔的剩余额度
+     * @param expiring 7 天内会作废的额度合计
+     */
+    data class Expiry(val atMs: Long, val amount: Long, val expiring: Long)
 
     /** 一次自动换号的记录，供 UI 显示"已从 X 切到 Y"。 */
     data class Switch(
@@ -164,6 +181,16 @@ object CreditMonitor {
     fun lastKnown(uid: String): Pair<Long, Long>? = readings[uid]?.let { it.value to it.atMs }
 
     /**
+     * 最近一次读到的到期概况。
+     *
+     * 返回 null = 从未读到过该账号的用量；`atMs` 为 0 = 读到了但上游没给可用时间。
+     * 两者必须分开 —— 把"没读到"画成"没有要过期的"正好是丢额度的那种误判。
+     */
+    fun expiryOf(uid: String): Expiry? = readings[uid]?.let {
+        Expiry(it.expiresAt, it.soonest, it.expiring)
+    }
+
+    /**
      * 把磁盘快照装进内存（幂等）。冷启动时网关没起也能显示上次余额。
      *
      * 解析失败直接把这个 key 清掉：宁可显示「积分未刷新」，也不要每次启动都撞同一份坏数据。
@@ -181,7 +208,16 @@ object CreditMonitor {
                     val t = o.optLong("t", 0L)
                     if (v != Long.MIN_VALUE && t > 0L) {
                         // 只补空缺：内存里已有更新读数时不要被旧盘值覆盖
-                        readings.putIfAbsent(uid, Reading(v, t))
+                        // 老数据没有 x / e：到期未知按 0 处理，不能因此丢弃整条读数。
+                        readings.putIfAbsent(
+                            uid,
+                            Reading(
+                                v, t,
+                                o.optLong("x", 0L),
+                                o.optLong("e", 0L),
+                                o.optLong("s", 0L),
+                            )
+                        )
                     }
                 }
             }.onFailure {
@@ -200,7 +236,20 @@ object CreditMonitor {
                 .take(BALANCES_KEEP)
             val obj = org.json.JSONObject()
             for (e in top) {
-                obj.put(e.key, org.json.JSONObject().put("v", e.value.value).put("t", e.value.atMs))
+                obj.put(
+                    e.key,
+                    org.json.JSONObject()
+                        .put("v", e.value.value)
+                        .put("t", e.value.atMs)
+                        // 到期未知（0）就不写：省字节，读回时缺省即 0，语义一致。
+                        .apply {
+                            if (e.value.expiresAt > 0L) {
+                                put("x", e.value.expiresAt)
+                                put("e", e.value.expiring)
+                                put("s", e.value.soonest)
+                            }
+                        }
+                )
             }
             prefs(app).edit().putString(BALANCES_KEY, obj.toString()).apply()
         }
@@ -212,15 +261,21 @@ object CreditMonitor {
      * 与 tick 里的内存写法分开：tick 每 30 秒一次，跟着写盘太频繁；
      * 只有用户显式刷新（一次 5 个账号）才值得持久化。
      */
-    fun storeReading(ctx: Context, uid: String, value: Long) {
+    fun storeReading(ctx: Context, uid: String, usage: TraeUpstream.Usage) {
         if (uid.isBlank()) return
-        record(uid, value)
+        record(uid, usage)
         persistBalances(ctx)
     }
 
     /** 内存写一条读数。tick / 扫描 / 批量刷新共用这一个入口，别在各处重复构造 Reading。 */
-    private fun record(uid: String, value: Long) {
-        readings[uid] = Reading(value, System.currentTimeMillis())
+    private fun record(uid: String, usage: TraeUpstream.Usage) {
+        readings[uid] = Reading(
+            value = usage.balance,
+            atMs = System.currentTimeMillis(),
+            expiresAt = usage.expiresAt,
+            expiring = usage.expiringSoon,
+            soonest = usage.soonestAmount,
+        )
     }
 
     /**
@@ -333,23 +388,22 @@ object CreditMonitor {
         val token = tokenFor(ctx, activeUid)
         // **不能**用 `TraeRegion.current` 兜底：此刻全局可能是别的账号的区，
         // 拿 A 的 token 打 B 区的 host 只会得到莫名其妙的错误。meta 缺失就跳过本次刷新。
-        val balance = if (token.isNullOrBlank() || activeMeta == null) null else
-            TraeUpstream.fetchUsage(token, activeUid, activeMeta.region)
-        if (balance != null) record(activeUid, balance)
-
+        val usage = if (token.isNullOrBlank() || activeMeta == null) null else
+            TraeUpstream.fetchUsageDetail(token, activeUid, activeMeta.region)
+        if (usage != null) record(activeUid, usage)
         val now = System.currentTimeMillis()
         val threshold = threshold(ctx)
         val autoEnabled = isAutoSwitchEnabled(ctx)
 
         var switched: Switch? = null
-        if (shouldSwitch(balance, threshold, autoEnabled) &&
+        if (shouldSwitch(usage?.balance, threshold, autoEnabled) &&
             !isDemoted(activeUid) &&
             now - lastScanAt >= SCAN_COOLDOWN_MS
         ) {
-            switched = trySwitchToRichest(ctx, metas, activeUid, activeMeta, balance!!, threshold)
+            switched = trySwitchToRichest(ctx, metas, activeUid, activeMeta, usage!!.balance, threshold)
         }
 
-        publish(Snapshot(activeUid, balance, now, switched))
+        publish(Snapshot(activeUid, usage?.balance, now, switched))
     }
 
     /**
@@ -360,7 +414,32 @@ object CreditMonitor {
         autoEnabled && balance != null && balance <= threshold
 
     /**
-     * 在其它国服账号里挑余额最高的，切过去。返回换号记录；没换成返回 null。
+     * 换号候选：一个账号的余额和最早一笔到期时间（0 = 上游没给）。
+     * 单独抽出来是为了让 [pickTarget] 能当纯函数测，不用构造整个 Context。
+     */
+    internal data class Target(val uid: String, val balance: Long, val expiresAt: Long)
+
+    /**
+     * 选谁：**触发条件不在这里**（仍是余额 ≤ 阈值），这里只回答"换给哪个账号"。
+     *
+     * 排序（抄 dsh-connect-trae 的结论，那边踩过两次坑）：
+     *  1. 有到期信息的排在未知前面 —— "不知道什么时候过期"不能当成"不会过期"；
+     *  2. 到期最早的优先 —— 额度过了期就是 0，留着不如先花掉；
+     *  3. 到期待平时才比余额（多的优先）；
+     *  4. uid 兜底，保证同样的输入永远得到同样的顺序（不然两行之间会抖）。
+     */
+    internal fun pickTarget(candidates: List<Target>, threshold: Long): String? =
+        candidates
+            .filter { it.balance > threshold }
+            .sortedWith(
+                compareBy<Target> { if (it.expiresAt > 0L) it.expiresAt else Long.MAX_VALUE }
+                    .thenByDescending { it.balance }
+                    .thenBy { it.uid }
+            )
+            .firstOrNull()?.uid
+
+    /**
+     * 在其它国服账号里挑一个切过去。返回换号记录；没换成返回 null。
      * 网络全在锁外；落笔在锁内且**复核 active 没被用户改动过**。
      */
     private fun trySwitchToRichest(
@@ -380,8 +459,8 @@ object CreditMonitor {
             return null
         }
 
-        var bestMeta: TraeAuthStore.AccountMeta? = null
-        var bestBalance = Long.MIN_VALUE
+        val scanned = ArrayList<Target>()
+        val metaByUid = HashMap<String, TraeAuthStore.AccountMeta>()
         var skippedExpired = 0
         for (m in candidates) {
             val c = TraeAuthStore.loadByUid(ctx, m.uid) ?: continue
@@ -393,16 +472,16 @@ object CreditMonitor {
                 skippedExpired++
                 continue
             }
-            val b = TraeUpstream.fetchUsage(c.accessToken, m.uid, m.region) ?: continue
-            record(m.uid, b)
-            if (b > threshold && b > bestBalance) {
-                bestBalance = b
-                bestMeta = m
-            }
+            val u = TraeUpstream.fetchUsageDetail(c.accessToken, m.uid, m.region) ?: continue
+            record(m.uid, u)
+            scanned += Target(m.uid, u.balance, u.expiresAt)
+            metaByUid[m.uid] = m
         }
         lastScanAt = System.currentTimeMillis()
 
-        val target = bestMeta
+        val bestUid = pickTarget(scanned, threshold)
+        val target = bestUid?.let { metaByUid[it] }
+        val bestBalance = bestUid?.let { uid -> scanned.first { it.uid == uid }.balance } ?: 0L
         if (target == null) {
             val note = if (skippedExpired > 0) "（其中 $skippedExpired 个 token 已过期，留给下次请求时自动续期）" else ""
             Log.i(TAG, "没有余额 > $threshold 的可切账号$note，保持当前账号（${SCAN_COOLDOWN_MS / 1000}s 内不再扫描）")
@@ -484,5 +563,23 @@ object CreditMonitor {
         check(shouldSwitch(0, 0, true)) { "自检失败：阈值 0 时余 0 应触发换号" }
         check(!shouldSwitch(1, 0, true)) { "自检失败：阈值 0 时余 1 不得触发换号" }
         check(!shouldSwitch(0, 0, false)) { "自检失败：总开关关闭时不得换号" }
+
+        // 换号选人：到期优先，未知排后，余额只在到期打平时参与
+        check(pickTarget(emptyList(), 10) == null) { "自检失败：无候选时不得选出账号" }
+        check(pickTarget(listOf(Target("low", 5, 1L)), 5) == null) { "自检失败：余额不高于阈值不得入选" }
+        check(
+            pickTarget(
+                listOf(Target("late", 300, 9_999_999L), Target("soon", 100, 1_000L)), 10
+            ) == "soon"
+        ) { "自检失败：余额少但到期早的应优先" }
+        check(
+            pickTarget(listOf(Target("unknown", 500, 0L), Target("soon", 50, 1_000L)), 10) == "soon"
+        ) { "自检失败：到期未知不得压过有到期信息的账号" }
+        check(
+            pickTarget(listOf(Target("small", 50, 0L), Target("big", 500, 0L)), 10) == "big"
+        ) { "自检失败：都未知时应比余额" }
+        check(
+            pickTarget(listOf(Target("b", 100, 1_000L), Target("a", 100, 1_000L)), 10) == "a"
+        ) { "自检失败：全平时必须按 uid 定序，保证结果稳定" }
     }
 }
