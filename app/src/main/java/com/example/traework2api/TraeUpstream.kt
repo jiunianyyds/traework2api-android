@@ -366,9 +366,10 @@ object TraeUpstream {
             val pack = packs.optJSONObject(i) ?: continue
             val base = pack.optJSONObject("entitlement_base_info") ?: continue
             if (base.optInt("available_endpoint", 0) != 0) continue
-            val limit = base.optJSONObject("product_extra")?.optJSONObject("package_extra")
-                ?.optJSONObject("quota")?.optDouble("credits_limit", -1.0)
-                ?: base.optJSONObject("quota")?.optDouble("credits_limit", -1.0) ?: -1.0
+            val productLimit = base.optJSONObject("product_extra")?.optJSONObject("package_extra")
+                ?.optJSONObject("quota")?.optDouble("credits_limit", -1.0) ?: -1.0
+            val limit = if (productLimit > 0) productLimit else
+                base.optJSONObject("quota")?.optDouble("credits_limit", -1.0) ?: -1.0
             if (limit <= 0) continue
             val remain = limit - (pack.optJSONObject("usage")?.optDouble("credits_amount", 0.0) ?: 0.0)
             if (remain <= 0) continue

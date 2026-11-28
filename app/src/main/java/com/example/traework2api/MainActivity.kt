@@ -463,13 +463,7 @@ class MainActivity : Activity() {
         if (navBar.current() != navIndex) navBar.select(navIndex, animate = false)
         // 局部操作（置顶/重命名/移动/删除/切换）后重建页面时恢复滚动位置，
         // 否则用户每点一次菜单就被弹回顶部，看不到刚改的那一行。
-        if (pendingScrollY >= 0) {
-            val y = pendingScrollY
-            pendingScrollY = -1
-            contentHost.post {
-                (contentHost.getChildAt(0) as? ScrollView)?.scrollTo(0, y)
-            }
-        }
+        // 真正的恢复点在 swapContent()：Tab 页和二级页都走那里，不能只照顾 render()。
     }
 
     /** 下次 render 后要恢复的滚动位置（-1 = 不恢复）。 */
@@ -493,9 +487,10 @@ class MainActivity : Activity() {
         val curLabel = cur?.nickname?.ifBlank { null } ?: cur?.uid
         val base = if (curLabel == null) "共 ${s.metas.size} 个 · 未选定"
         else "共 ${s.metas.size} 个 · 当前 $curLabel"
-        // 「临期优先」是换号策略的名字：开着自动换号时点名，关了就不画 —— 不然会有
-        // 一枚永远不变的标签占着副标题。
-        return if (CreditMonitor.isAutoSwitchEnabled(this)) "$base · 临期优先" else base
+        // 「临期优先」是换号策略的名字：自动换号 + 临期优先都开着才点名。
+        return if (CreditMonitor.isAutoSwitchEnabled(this) && CreditMonitor.isExpiryFirstEnabled(this)) {
+            "$base · 临期优先"
+        } else base
     }
 
     /** 导航代次：每次换页自增，过期的那次 post 直接放弃（快速连切只认最后一页）。 */
@@ -508,6 +503,10 @@ class MainActivity : Activity() {
      * （Aurora 柔光底），看起来就是"切页闪一下"。现在旧页在新页挂上去之后再摘，
      * 帧里至少总有一页内容。
      *
+     * 同页刷新（[pendingScrollY] >= 0）走另一条路径：新页透明垫在上面，旧页先不摘；
+     * 等 `OnPreDraw` 把新页滚到原位、再显形并摘旧页 —— 否则新页会先用 scrollY=0
+     * 画一帧，用户看到顶部内容闪一下再跳回去。
+     *
      * 只对**新页自己**做 alpha/translationY：容器 contentHost 的属性一旦被动过，
      * 后续 layout / 滚动恢复都会拿着一个中间值。
      *
@@ -517,6 +516,32 @@ class MainActivity : Activity() {
         pageGeneration++
         val gen = pageGeneration
         contentHost.animate().cancel()
+        // 同页刷新要保滚动：新页先透明挂在旧页上面，等第一次绘制前把 scrollY 落好再显形，
+        // 否则新页会先用 scrollY=0 画一帧，看起来就是"闪一下 / 跳一下"。
+        val restoreY = pendingScrollY
+        if (restoreY >= 0) {
+            pendingScrollY = -1
+            newPage.alpha = 0f
+            newPage.translationY = 0f
+            contentHost.addView(newPage)
+            newPage.viewTreeObserver.addOnPreDrawListener(
+                object : android.view.ViewTreeObserver.OnPreDrawListener {
+                    override fun onPreDraw(): Boolean {
+                        newPage.viewTreeObserver.removeOnPreDrawListener(this)
+                        if (gen != pageGeneration || !newPage.isAttachedToWindow) return true
+                        (newPage as? ScrollView)?.scrollTo(0, restoreY)
+                        newPage.alpha = 1f
+                        // 旧页一直垫在下面，直到新页已经滚到正确位置才摘掉
+                        while (contentHost.childCount > 1) {
+                            if (contentHost.getChildAt(0) === newPage) break
+                            contentHost.removeViewAt(0)
+                        }
+                        return true
+                    }
+                }
+            )
+            return
+        }
         val play = animate && Motion.animationsEnabled(this)
         if (play) {
             newPage.alpha = 0f
@@ -613,6 +638,8 @@ class MainActivity : Activity() {
      * ⚠️ 不能拿 `render(currentPage)` 当"刷新界面"用：那会把正停在二级页的用户踢回 Tab 页。
      */
     private fun redraw() {
+        // 同页刷新不是导航：先把当前位置存下来，swapContent 会在新页挂好后还原。
+        pendingScrollY = currentScrollY()
         when (subPage) {
             SUB_KEEP_ALIVE -> openKeepAlive()
             SUB_ACCOUNT_MORE -> openAccountMore()
@@ -955,19 +982,16 @@ class MainActivity : Activity() {
                 addView(row(top = Tokens.SPACE_3) {
                     addView(LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.VERTICAL
-                        addView(text(quotaValue(accountBalance?.toString()), Tokens.TEXT_2XL, true, "primary_on_soft")
+                        val cachedBalance = accountBalance ?: activeUid?.let { CreditMonitor.lastKnown(it)?.first }
+                        addView(text(quotaValue(cachedBalance?.toString()), Tokens.TEXT_2XL, true, "primary_on_soft")
                             .apply { includeFontPadding = false })
                         addView(captionText("可用积分").let { it.setPadding(0, dp(2), 0, 0); it })
                     }, weighted())
                     addView(TextAction(this@MainActivity, if (quotaLoading) "刷新中…" else "刷新") { refreshQuota() },
                         lp(-2, -2))
                 })
-                // 到期明细放在「可用积分」**下面**，三行说清三件事：
-                //   1. 临期是什么口径（7 天内到期的积分包）；
-                //   2. 最早那一笔：多少积分、还有几天几小时几分钟、具体时间；
-                //   3. 窗口内最晚那一笔的倒计时。
-                // 之前用 chip 一句话（「临期 751 · 其中 451 在 4 天后到期」）—— chip 装不下
-                // 口径和两个时间点，而且 751/451 没有单位，读不出是积分。
+                // 到期明细放在「可用积分」下面：第一行是 7 天窗口合计，
+                // 第二行是最早一笔的剩余额度与精确到分钟的倒计时。
                 activeUid?.let { uid ->
                     val e = CreditMonitor.expiryOf(uid)
                     if (e != null && e.expiring > 0L && e.atMs > 0L) {
@@ -1200,7 +1224,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 账号行第二行：临期额度（`临期 900（2天）`）与配色。
+     * 账号行第二行：临期额度（`临期 900 积分 · 2天1时`）与配色。
      *
      * 返回 null = 7 天窗口外 / 没数据，整行不画 —— 不写"无临期"，那和"不知道"会被读混。
      */
@@ -1249,7 +1273,7 @@ class MainActivity : Activity() {
     private fun ceilHours(leftMs: Long): Long = (leftMs + 3_599_999L) / 3_600_000L
 
     /**
-     * 详情页「积分到期」一行：`7 天内将有 683 积分 · 最早 3天7小时23分后过期`。
+     * 详情页「积分到期」：窗口合计、最早一笔额度、最早到期倒计时按语义分三行。
      *
      * 读不到（从未刷新 / 上游没给 end_time）一律写「—」：写 0 或"无"会被读成
      * "没有要过期的额度"，那和"不知道"是两件事。
@@ -1420,14 +1444,74 @@ class MainActivity : Activity() {
         return host
     }
 
-    /** 通用条目菜单（AlertDialog 列表）。 */
-    private fun showItemMenu(title: String, items: List<Pair<String, () -> Unit>>) {
+    /** 通用条目菜单（AlertDialog 列表）；带 [hint] 时换成带说明的自绘列表。 */
+    private fun showItemMenu(
+        title: String,
+        items: List<Pair<String, () -> Unit>>,
+        hint: String? = null,
+    ) {
         if (items.isEmpty()) return
+        if (hint != null) {
+            showHintedMenu(title, hint, items)
+            return
+        }
         val dlg = AlertDialog.Builder(this)
             .setTitle(title)
             .setItems(items.map { it.first }.toTypedArray()) { _, i -> items[i].second() }
             .create()
         trackDialog(dlg)
+        Motion.applyDialogMotion(dlg)
+        dlg.show()
+    }
+
+    /**
+     * 带用途说明的条目菜单：标题 / 说明 / 选项排在一个面板里。
+     *
+     * 平台 AlertDialog 同时 `setMessage` + `setItems` 时列表会被消息顶掉（实测只剩说明），
+     * 所以这里自绘；顺带把平台那套超大行高压到 44dp。
+     */
+    private fun showHintedMenu(
+        title: String,
+        hint: String,
+        items: List<Pair<String, () -> Unit>>,
+    ) {
+        var dialog: AlertDialog? = null
+        fun choice(label: String, action: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = Tokens.TEXT_MD
+            setTextColor(color("on_surface"))
+            gravity = Gravity.CENTER
+            minHeight = dp(Tokens.MIN_TOUCH)
+            setPadding(dp(10), 0, dp(10), 0)
+            includeFontPadding = false
+            background = shape("surface_container", Tokens.RADIUS_CONTROL)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                dialog?.dismiss()
+                action()
+            }
+            Motion.installAlphaFeedback(this)
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD), dp(Tokens.CARD_PAD))
+            addView(text(title, Tokens.TEXT_MD, true))
+            addView(captionText(hint), top(Tokens.SPACE_2))
+            items.chunked(2).forEachIndexed { index, pair ->
+                addView(row(Tokens.SPACE_2) {
+                    addView(choice(pair[0].first, pair[0].second), weighted())
+                    if (pair.size > 1) {
+                        addView(choice(pair[1].first, pair[1].second), weighted(start = Tokens.SPACE_2))
+                    }
+                }, top(if (index == 0) Tokens.SPACE_3 else Tokens.SPACE_2))
+            }
+            addView(TextAction(this@MainActivity, "取消") { dialog?.dismiss() }, top(Tokens.SPACE_1))
+        }
+        val dlg = AlertDialog.Builder(this).setView(panel).create()
+        dialog = dlg
+        trackDialog(dlg)
+        dlg.setOnShowListener { dlg.window?.setBackgroundDrawable(shape("surface", Tokens.RADIUS_CARD)) }
         Motion.applyDialogMotion(dlg)
         dlg.show()
     }
@@ -2401,12 +2485,75 @@ class MainActivity : Activity() {
         addView(sectionRow("积分监测 · 自动换号", 0))
         addView(glassCard(topMargin = 0) {
             val autoOn = CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
-            addView(toggleRow("自动换号", "余额低于阈值时，优先切到积分快到期的国服账号", autoOn) {
+            addView(toggleRow("自动换号", "余额低于阈值时自动切号", autoOn) {
                 val next = !CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
                 CreditMonitor.setAutoSwitchEnabled(this@MainActivity, next)
                 toast(if (next) "自动换号已开启" else "自动换号已关闭")
                 redraw()
             })
+            val expiryOn = CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
+            addView(toggleRow("临期优先", expiryFirstSubtitle(), expiryOn) {
+                val next = !CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
+                CreditMonitor.setExpiryFirstEnabled(this@MainActivity, next)
+                toast(if (next) "临期优先已开启" else "临期优先已关闭")
+                redraw()
+            }, top(Tokens.SPACE_2))
+            if (expiryOn) {
+                addView(row(Tokens.SPACE_2) {
+                    addView(settingCell(
+                        "临期窗口",
+                        expiryWindowLabel(CreditMonitor.expiryWindowHours(this@MainActivity))
+                    ) {
+                        showItemMenu("临期窗口", listOf(
+                            "1 天" to { setExpiryWindow(24) },
+                            "2 天（推荐）" to { setExpiryWindow(48) },
+                            "3 天" to { setExpiryWindow(72) },
+                            "7 天" to { setExpiryWindow(168) },
+                        ), hint = "到期时间落在这个窗口内的积分，才会触发临期换号。\n" +
+                            "窗口越长越容易提前切，2 天通常够用。")
+                    }, weighted())
+
+                    addView(settingCell(
+                        "最少临期积分",
+                        expiryMinLabel(CreditMonitor.expiryMinAmount(this@MainActivity))
+                    ) { promptExpiryMin { redraw() } }, weighted(start = Tokens.SPACE_2))
+                }, top(Tokens.SPACE_3))
+
+                addView(row(Tokens.SPACE_2) {
+                    addView(settingCell(
+                        "临期切换冷却",
+                        "${CreditMonitor.expiryCooldownMs(this@MainActivity) / 60_000} 分钟"
+                    ) {
+                        showItemMenu("临期切换冷却", listOf(
+                            "5 分钟" to { setExpiryCooldown(5) },
+                            "10 分钟" to { setExpiryCooldown(10) },
+                            "15 分钟（推荐）" to { setExpiryCooldown(15) },
+                            "30 分钟" to { setExpiryCooldown(30) },
+                            "60 分钟" to { setExpiryCooldown(60) },
+                        ), hint = "两次临期主动换号至少间隔这么久，避免刚切过去又马上切走。\n" +
+                            "余额低于阈值触发的换号不受这个限制。")
+                    }, weighted())
+
+                    addView(settingCell(
+                        "手动选号保护",
+                        expiryGuardLabel(CreditMonitor.manualGuardMs(this@MainActivity) / 60_000)
+                    ) {
+                        showItemMenu("手动选号保护", listOf(
+                            "关闭" to { setManualGuard(0) },
+                            "30 分钟（推荐）" to { setManualGuard(30) },
+                            "1 小时" to { setManualGuard(60) },
+                            "2 小时" to { setManualGuard(120) },
+                        ), hint = "你手动选过账号后，这段时间内不再因临期自动切走。\n" +
+                            "余额不足时仍会自动换号；选「关闭」则不保护。")
+                    }, weighted(start = Tokens.SPACE_2))
+                }, top(Tokens.SPACE_2))
+
+                addView(TextAction(this@MainActivity, "恢复默认") {
+                    CreditMonitor.resetExpiryDefaults(this@MainActivity)
+                    toast("临期优先已恢复默认")
+                    redraw()
+                }, top(Tokens.SPACE_1))
+            }
             addView(topLineSection(4) {
                 addView(row {
                     addView(LinearLayout(this@MainActivity).apply {
@@ -2763,6 +2910,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 when (r) {
                     TraeAuthStore.StoreResult.Success -> {
+                        CreditMonitor.noteManualSwitch(this)
                         // 区域以账号为准（锁内校验 active 一致才写，旧线程不会覆盖新账号）
                         TraeAuthStore.publishRegionIfActive(this, meta.uid, meta.region)
                         // 切号 = 换了身份：上一个账号的积分/签到状态作废
@@ -2983,7 +3131,8 @@ class MainActivity : Activity() {
         if (sw != null && sw.atMs > seenSwitchAt) {
             seenSwitchAt = sw.atMs
             invalidateAccountQuota()
-            toast("积分低于阈值，已自动切到 ${sw.toNick}（余 ${sw.toBalance}）")
+            val why = if (sw.reason == CreditMonitor.SwitchReason.EXPIRY_SOON) "积分临期" else "积分低于阈值"
+            toast("$why，已自动切到 ${sw.toNick}（余 ${sw.toBalance}）")
             // 账号页要整页重绘：昵称 / UID / 区域都变了，改一行文字覆盖不了
             if (currentPage == Page.ACCOUNT && subPage == null) redraw()
             return
@@ -2992,6 +3141,109 @@ class MainActivity : Activity() {
     }
 
     /** 阈值输入：任意非负整数（不是固定几档，用户要能填自己的数字）。 */
+    /** 设置页「标题 + 当前值 + 修改」一行。 */
+    private fun settingRow(label: String, value: String, onClick: () -> Unit): LinearLayout =
+        topLineSection(4) {
+            addView(row {
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(text(label, Tokens.TEXT_MD, false))
+                    addView(captionText(value).let { it.setPadding(0, dp(2), 0, 0); it })
+                }, weighted())
+                addView(TextAction(this@MainActivity, "修改", onClick), lp(-2, -2))
+            })
+        }
+
+    /** 设置页紧凑格子：小标题 + 当前值 + 修改提示，整格可点。 */
+    private fun settingCell(label: String, value: String, onClick: () -> Unit): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = shape("surface_container", Tokens.RADIUS_CONTROL)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+            Motion.installAlphaFeedback(this)
+            addView(captionText(label))
+            addView(row(2) {
+                addView(text(value, Tokens.TEXT_MD, true, "primary"))
+                addView(View(this@MainActivity), weighted())
+                addView(captionText("修改", "accent"))
+            })
+        }
+
+    private fun expiryWindowLabel(hours: Long): String = when (hours) {
+        24L -> "1 天"
+        48L -> "2 天"
+        72L -> "3 天"
+        168L -> "7 天"
+        else -> "$hours 小时"
+    }
+
+    private fun expiryMinLabel(value: Long): String =
+        if (value <= 0L) "不限制" else "${formatNumber(value)} 积分"
+
+    private fun expiryGuardLabel(minutes: Long): String = when (minutes) {
+        0L -> "关闭"
+        60L -> "1 小时"
+        120L -> "2 小时"
+        else -> "$minutes 分钟"
+    }
+
+    private fun expiryFirstSubtitle(): String {
+        val window = expiryWindowLabel(CreditMonitor.expiryWindowHours(this))
+        val min = CreditMonitor.expiryMinAmount(this)
+        val tail = if (min <= 0L) "有到期就先切去花掉" else "满 ${formatNumber(min)} 积分就切"
+        return "${window}内到期、$tail"
+    }
+
+    private fun setExpiryWindow(hours: Long) {
+        CreditMonitor.setExpiryWindowHours(this, hours)
+        toast("临期窗口：${expiryWindowLabel(hours)}")
+        redraw()
+    }
+
+    private fun setExpiryCooldown(minutes: Long) {
+        CreditMonitor.setExpiryCooldownMin(this, minutes)
+        toast("临期切换冷却：$minutes 分钟")
+        redraw()
+    }
+
+    private fun setManualGuard(minutes: Long) {
+        CreditMonitor.setManualGuardMin(this, minutes)
+        toast("手动选号保护：${expiryGuardLabel(minutes)}")
+        redraw()
+    }
+
+    private fun promptExpiryMin(onDone: () -> Unit) {
+        val edit = EditText(this).apply {
+            hint = "最早一笔剩余 ≥ 这个值才切"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(CreditMonitor.expiryMinAmount(this@MainActivity).toString())
+            setSelection(text.length)
+            setTextColor(color("on_surface"))
+            setHintTextColor(color("on_surface_variant"))
+            background = shape("surface_container", Tokens.RADIUS_CONTROL)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        confirmDialog(
+            title = "最少临期积分",
+            message = "最早到期那一笔还剩这么多积分，才值得为它切号。\n" +
+                "填 0 = 有到期就切；门槛越低，切换可能越频繁。",
+            okText = "保存",
+            content = edit,
+        ) {
+            val value = edit.text?.toString()?.trim()?.toLongOrNull()
+            if (value == null || value < 0L || value > 100_000L) {
+                toast("请输入 0–100000 之间的整数")
+                return@confirmDialog
+            }
+            CreditMonitor.setExpiryMinAmount(this, value)
+            toast("最少临期积分：${expiryMinLabel(value)}")
+            onDone()
+        }
+    }
+
     private fun promptThreshold(onDone: () -> Unit) {
         val edit = EditText(this).apply {
             hint = "剩余积分 ≤ 这个值就换号"
@@ -3372,10 +3624,20 @@ class MainActivity : Activity() {
                 accountBalance = usage?.balance ?: accountBalance
                 accountCheckin = c ?: accountCheckin
                 quotaLoading = false
+                // 账号卡还有临期积分块，不能只改大数字：写回完整读数后同页保位重绘，
+                // 余额、7 天临期合计与最早一笔倒计时才能一起更新。
+                if (usage != null) {
+                    CreditMonitor.storeReading(this@MainActivity, cred.uid, usage)
+                }
                 // [quiet] = 进账号页的自动拉取：用户只是点了个 Tab，不该被"已更新"打扰。
                 // 只有他真的点了「刷新」才需要回执。
                 if (!quiet) toast(if (usage == null) "未获取到额度" else "已更新")
                 quotaApply?.invoke()
+                // 自动拉取只有拿到签到状态才重绘；若该接口失败，accountCheckin 仍为 null，
+                // 重绘会再次排队自动拉取，形成循环。手动刷新无论签到状态如何都更新用量块。
+                if (usage != null && currentPage == Page.ACCOUNT && subPage == null && (!quiet || c != null)) {
+                    renderKeepingScroll(Page.ACCOUNT)
+                }
             }
         }
     }

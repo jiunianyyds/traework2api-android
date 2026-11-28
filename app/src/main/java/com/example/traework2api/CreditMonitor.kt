@@ -39,6 +39,12 @@ object CreditMonitor {
     private const val PREFS = "traework2api_prefs"
     private const val KEY_AUTO = "auto_switch_enabled"
     private const val KEY_THRESHOLD = "auto_switch_threshold"
+    private const val KEY_EXPIRY_FIRST = "expiry_first_enabled"
+    private const val KEY_EXPIRY_WINDOW_H = "expiry_window_hours"
+    private const val KEY_EXPIRY_MIN = "expiry_min_amount"
+    private const val KEY_EXPIRY_COOLDOWN_MIN = "expiry_switch_cooldown_min"
+    private const val KEY_MANUAL_GUARD_MIN = "manual_switch_guard_min"
+    private const val KEY_MANUAL_SWITCH_AT = "manual_switch_at_ms"
 
     /**
      * 余额快照的**磁盘**副本：`{"<uid>":{"v":1234,"t":1731...}}`。
@@ -78,6 +84,21 @@ object CreditMonitor {
 
     private const val DEFAULT_THRESHOLD = 5L
 
+    /** 临期优先的默认值（设置页可改，全部 clamp 后使用）。 */
+    const val DEFAULT_EXPIRY_WINDOW_HOURS = 48L
+    const val DEFAULT_EXPIRY_MIN_AMOUNT = 100L
+    const val DEFAULT_EXPIRY_COOLDOWN_MIN = 15L
+    const val DEFAULT_MANUAL_GUARD_MIN = 30L
+
+    /** 后台扫一遍其它账号到期情况的间隔。只影响临期优先，不跟 30 秒 tick 挂钩。 */
+    private const val EXPIRY_SCAN_INTERVAL_MS = 30 * 60_000L
+
+    /** 候选至少比当前早这么多才切：只防上游 end_time 抖动，不做 12 小时滞回。 */
+    private const val EXPIRY_EPSILON_MS = 15 * 60_000L
+
+    /** 主动切号只认 2 小时内的读数。扫描失败 / 数据过期就不切。 */
+    private const val EXPIRY_FRESH_MS = 2 * 60 * 60_000L
+
     /** 一次余额读数。只存**成功**读到的值，失败（null）不写，见 [balanceOf]。 */
     private data class Reading(
         val value: Long,
@@ -97,6 +118,12 @@ object CreditMonitor {
      */
     data class Expiry(val atMs: Long, val amount: Long, val expiring: Long)
 
+    /** 换号原因：决定 UI 文案，也决定要不要把旧账号打入冷却。 */
+    enum class SwitchReason(val label: String) {
+        LOW_BALANCE("余额低于阈值"),
+        EXPIRY_SOON("积分临期"),
+    }
+
     /** 一次自动换号的记录，供 UI 显示"已从 X 切到 Y"。 */
     data class Switch(
         val fromUid: String,
@@ -106,6 +133,7 @@ object CreditMonitor {
         val toNick: String,
         val toBalance: Long,
         val atMs: Long,
+        val reason: SwitchReason = SwitchReason.LOW_BALANCE,
     )
 
     /** 一次 tick 的结果，回调给 UI。 */
@@ -126,6 +154,8 @@ object CreditMonitor {
     @Volatile private var latest: Snapshot? = null
     @Volatile private var lastSwitch: Switch? = null
     @Volatile private var lastScanAt = 0L
+    @Volatile private var lastExpiryScanAt = 0L
+    @Volatile private var lastExpirySwitchAt = 0L
     @Volatile private var running = false
     @Volatile private var appCtx: Context? = null
     @Volatile private var worker: Thread? = null
@@ -155,6 +185,66 @@ object CreditMonitor {
     fun setThreshold(ctx: Context, value: Long) {
         prefs(ctx).edit().putLong(KEY_THRESHOLD, value.coerceAtLeast(0L)).apply()
     }
+
+    /** 临期优先：开启后，别的账号有积分快到期时会主动切过去先花掉。 */
+    fun isExpiryFirstEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_EXPIRY_FIRST, true)
+
+    fun setExpiryFirstEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_EXPIRY_FIRST, enabled).apply()
+    }
+
+    /** 临期窗口（小时）：只在最早一笔到期前这么久内主动切。 */
+    fun expiryWindowHours(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_EXPIRY_WINDOW_H, DEFAULT_EXPIRY_WINDOW_HOURS).coerceIn(24L, 168L)
+
+    fun setExpiryWindowHours(ctx: Context, hours: Long) {
+        prefs(ctx).edit().putLong(KEY_EXPIRY_WINDOW_H, hours.coerceIn(24L, 168L)).apply()
+    }
+
+    /** 最少临期额度：最早那一笔剩余低于这个数就不值得切；0 = 不限制。 */
+    fun expiryMinAmount(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_EXPIRY_MIN, DEFAULT_EXPIRY_MIN_AMOUNT).coerceIn(0L, 100_000L)
+
+    fun setExpiryMinAmount(ctx: Context, value: Long) {
+        prefs(ctx).edit().putLong(KEY_EXPIRY_MIN, value.coerceIn(0L, 100_000L)).apply()
+    }
+
+    /** 两次「临期主动切」之间的最小间隔；低余额换号不受它限制。 */
+    fun expiryCooldownMs(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_EXPIRY_COOLDOWN_MIN, DEFAULT_EXPIRY_COOLDOWN_MIN)
+            .coerceIn(5L, 120L) * 60_000L
+
+    fun setExpiryCooldownMin(ctx: Context, minutes: Long) {
+        prefs(ctx).edit().putLong(KEY_EXPIRY_COOLDOWN_MIN, minutes.coerceIn(5L, 120L)).apply()
+    }
+
+    /** 用户手动选号后的保护期；只挡「临期主动切」，不挡余额不足必须切。 */
+    fun manualGuardMs(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_MANUAL_GUARD_MIN, DEFAULT_MANUAL_GUARD_MIN)
+            .coerceIn(0L, 1440L) * 60_000L
+
+    fun setManualGuardMin(ctx: Context, minutes: Long) {
+        prefs(ctx).edit().putLong(KEY_MANUAL_GUARD_MIN, minutes.coerceIn(0L, 1440L)).apply()
+    }
+
+    fun resetExpiryDefaults(ctx: Context) {
+        prefs(ctx).edit()
+            .putBoolean(KEY_EXPIRY_FIRST, true)
+            .putLong(KEY_EXPIRY_WINDOW_H, DEFAULT_EXPIRY_WINDOW_HOURS)
+            .putLong(KEY_EXPIRY_MIN, DEFAULT_EXPIRY_MIN_AMOUNT)
+            .putLong(KEY_EXPIRY_COOLDOWN_MIN, DEFAULT_EXPIRY_COOLDOWN_MIN)
+            .putLong(KEY_MANUAL_GUARD_MIN, DEFAULT_MANUAL_GUARD_MIN)
+            .apply()
+    }
+
+    /** 用户手动切了号：保护期内不做临期主动切（免得跟用户抢方向盘）。 */
+    fun noteManualSwitch(ctx: Context) {
+        prefs(ctx).edit().putLong(KEY_MANUAL_SWITCH_AT, System.currentTimeMillis()).apply()
+    }
+
+    private fun manualSwitchAt(ctx: Context): Long =
+        prefs(ctx).getLong(KEY_MANUAL_SWITCH_AT, 0L)
 
     // ------------------------------------------------------------------
     // 对外查询
@@ -401,6 +491,13 @@ object CreditMonitor {
             now - lastScanAt >= SCAN_COOLDOWN_MS
         ) {
             switched = trySwitchToRichest(ctx, metas, activeUid, activeMeta, usage!!.balance, threshold)
+        } else if (autoEnabled && isExpiryFirstEnabled(ctx) &&
+            usage != null && usage.expiresAt > 0L &&
+            !isDemoted(activeUid) &&
+            now - lastExpirySwitchAt >= expiryCooldownMs(ctx) &&
+            now - manualSwitchAt(ctx) >= manualGuardMs(ctx)
+        ) {
+            switched = trySwitchExpiry(ctx, metas, activeUid, activeMeta, usage, threshold, now)
         }
 
         publish(Snapshot(activeUid, usage?.balance, now, switched))
@@ -417,7 +514,53 @@ object CreditMonitor {
      * 换号候选：一个账号的余额和最早一笔到期时间（0 = 上游没给）。
      * 单独抽出来是为了让 [pickTarget] 能当纯函数测，不用构造整个 Context。
      */
-    internal data class Target(val uid: String, val balance: Long, val expiresAt: Long)
+    internal data class Target(
+        val uid: String,
+        val balance: Long,
+        val expiresAt: Long,
+    )
+
+    /** 临期主动切的候选：比 [Target] 多带"最早那一笔还剩多少"。 */
+    internal data class ExpiryTarget(
+        val uid: String,
+        val balance: Long,
+        val expiresAt: Long,
+        val amount: Long,
+    )
+
+    /**
+     * 临期主动切选谁：严格按最早截止优先（EDF）。
+     *
+     * 与 [pickTarget] 分开：低余额换号是"余额快没了不得不换"，这里是"趁到期前先花掉"，
+     * 后者要额外满足窗口、最低额度、以及当前账号确实更晚到期。
+     *
+     * @param activeExpiresAt 当前账号最早到期时间；0（未知）时**不主动切**，无法证明它不比候选更早
+     * @param windowMs 只在候选到期前这么久内动手
+     * @param minAmount 最早一笔剩余的门槛，0 = 不限制（仍要求 > 0）
+     */
+    internal fun pickExpiryTarget(
+        candidates: List<ExpiryTarget>,
+        activeExpiresAt: Long,
+        threshold: Long,
+        minAmount: Long,
+        now: Long,
+        windowMs: Long,
+    ): String? {
+        if (activeExpiresAt <= 0L) return null
+        return candidates
+            .filter { it.balance > threshold }
+            .filter { it.expiresAt > now && it.expiresAt - now <= windowMs }
+            .filter { it.amount > 0L && it.amount >= minAmount }
+            // 只要比当前早（留 15 分钟防时间抖动）；不做 12 小时滞回。
+            .filter { it.expiresAt <= activeExpiresAt - EXPIRY_EPSILON_MS }
+            .sortedWith(
+                compareBy<ExpiryTarget> { it.expiresAt }
+                    .thenByDescending { it.amount }
+                    .thenByDescending { it.balance }
+                    .thenBy { it.uid }
+            )
+            .firstOrNull()?.uid
+    }
 
     /**
      * 选谁：**触发条件不在这里**（仍是余额 ≤ 阈值），这里只回答"换给哪个账号"。
@@ -494,12 +637,36 @@ object CreditMonitor {
         // 换号会让正在进行的对话换一个上游账号，上一轮的上下文与 prompt cache 全部作废，
         // 用户看到的是"忽然变慢 + 这一轮特别贵"。等请求间隙再切，代价只是晚几十秒。
         // （完整版是按 session_id 绑定账号，需要 per-request 指定出口，架构改动大，先不做。）
-        val idleMs = System.currentTimeMillis() - LocalFakeServer.lastRequestAt
-        if (LocalFakeServer.lastRequestAt > 0L && idleMs < ACTIVE_SESSION_IDLE_MS) {
-            Log.i(TAG, "最近 ${idleMs / 1000}s 内有请求，暂不自动换号（避免打断对话与 prompt cache）")
+        return commitSwitch(
+            ctx, fromUid, fromMeta, fromBalance, target, bestBalance, SwitchReason.LOW_BALANCE
+        )
+    }
+
+    /** 最近有没有请求在跑（换号会打断对话与 prompt cache，需要等间隙）。 */
+    private fun hasRecentRequest(now: Long): Boolean {
+        val last = LocalFakeServer.lastRequestAt
+        return last > 0L && now - last < ACTIVE_SESSION_IDLE_MS
+    }
+
+    /**
+     * 落笔切号：复核 active 未被改动 → 写 active / 区域 → 生成 [Switch] 记录。
+     *
+     * 低余额换号会把旧账号打入冷却；临期主动切**不**降级旧账号 —— 它只是暂时让位，
+     * 过一会儿还要按到期顺序回来继续花。
+     */
+    private fun commitSwitch(
+        ctx: Context,
+        fromUid: String,
+        fromMeta: TraeAuthStore.AccountMeta?,
+        fromBalance: Long,
+        target: TraeAuthStore.AccountMeta,
+        targetBalance: Long,
+        reason: SwitchReason,
+    ): Switch? {
+        if (hasRecentRequest(System.currentTimeMillis())) {
+            Log.i(TAG, "最近有请求在跑，暂不自动换号（避免打断对话与 prompt cache）")
             return null
         }
-
         val applied = Gateway.locked {
             if (TraeAuthStore.activeUid(ctx) != fromUid) {
                 Log.i(TAG, "扫描期间当前账号已被改动，放弃本次自动换号")
@@ -513,19 +680,108 @@ object CreditMonitor {
         }
         if (!applied) return null
 
-        demote(fromUid)
+        if (reason == SwitchReason.LOW_BALANCE) demote(fromUid)
         val record = Switch(
             fromUid = fromUid,
             fromNick = fromMeta?.nickname?.ifBlank { null } ?: fromUid,
             fromBalance = fromBalance,
             toUid = target.uid,
             toNick = target.nickname.ifBlank { target.uid },
-            toBalance = bestBalance,
+            toBalance = targetBalance,
             atMs = System.currentTimeMillis(),
+            reason = reason,
         )
         lastSwitch = record
-        Log.i(TAG, "积分低于阈值($fromBalance ≤ $threshold)，自动切到 ${target.uid}（余 $bestBalance）")
+        if (reason == SwitchReason.EXPIRY_SOON) lastExpirySwitchAt = record.atMs
+        Log.i(TAG, "${reason.label}：自动从 ${record.fromNick} 切到 ${record.toNick}（余 $targetBalance）")
         return record
+    }
+
+    /**
+     * 临期主动切：有别的账号的积分快到期时，先切过去把它花掉。
+     *
+     * 只在当前账号余额高于阈值时才会被调用（余额不足走 [trySwitchToRichest]）。
+     * 到期数据每 [EXPIRY_SCAN_INTERVAL_MS] 扫一轮，扫描失败 / 读数超过
+     * [EXPIRY_FRESH_MS] 的候选一律不参与，宁可这次不救也不按旧数据乱切。
+     */
+    private fun trySwitchExpiry(
+        ctx: Context,
+        metas: List<TraeAuthStore.AccountMeta>,
+        fromUid: String,
+        fromMeta: TraeAuthStore.AccountMeta?,
+        activeUsage: TraeUpstream.Usage,
+        threshold: Long,
+        now: Long,
+    ): Switch? {
+        if (hasRecentRequest(now)) return null
+
+        val dueScan = lastExpiryScanAt == 0L || now - lastExpiryScanAt >= EXPIRY_SCAN_INTERVAL_MS
+        val targets = if (dueScan) {
+            scanExpiryTargets(ctx, metas, fromUid)
+        } else {
+            cachedExpiryTargets(ctx, metas, fromUid, now)
+        }
+        if (targets.isEmpty()) return null
+
+        val bestUid = pickExpiryTarget(
+            candidates = targets,
+            activeExpiresAt = activeUsage.expiresAt,
+            threshold = threshold,
+            minAmount = expiryMinAmount(ctx),
+            now = now,
+            windowMs = expiryWindowHours(ctx) * 3_600_000L,
+        ) ?: return null
+        val target = metas.firstOrNull { it.uid == bestUid } ?: return null
+        val bestBalance = targets.first { it.uid == bestUid }.balance
+        val bestExpiry = targets.first { it.uid == bestUid }.expiresAt
+        Log.i(TAG, "发现临期账号 ${target.uid}：最早 ${(bestExpiry - now) / 60_000} 分钟后到期，余 $bestBalance")
+        return commitSwitch(
+            ctx, fromUid, fromMeta, activeUsage.balance, target, bestBalance, SwitchReason.EXPIRY_SOON
+        )
+    }
+
+    /** 扫一轮其它可切换账号的用量，返回可用于临期决策的候选。 */
+    private fun scanExpiryTargets(
+        ctx: Context,
+        metas: List<TraeAuthStore.AccountMeta>,
+        fromUid: String,
+    ): List<ExpiryTarget> {
+        val targets = ArrayList<ExpiryTarget>()
+        var skippedToken = 0
+        for (m in metas) {
+            if (m.uid == fromUid || !m.region.isSupported || isDemoted(m.uid)) continue
+            val c = TraeAuthStore.loadByUid(ctx, m.uid) ?: continue
+            // 同低余额扫描：只查 token 还有效的，不在扫描里续期（续期要抢 tokenLock）。
+            if (c.accessToken.isBlank() || TraeAuthApi.expiredWithin(c.expiresAt, SKEW_SEC)) {
+                skippedToken++
+                continue
+            }
+            val u = TraeUpstream.fetchUsageDetail(c.accessToken, m.uid, m.region) ?: continue
+            record(m.uid, u)
+            targets += ExpiryTarget(m.uid, u.balance, u.expiresAt, u.soonestAmount)
+        }
+        lastExpiryScanAt = System.currentTimeMillis()
+        Log.i(TAG, "临期扫描完成：${targets.size} 个可用候选，跳过 $skippedToken 个过期 token")
+        return targets
+    }
+
+    /** 未到扫描点时用内存读数；超过保鲜期或 token 不可用的候选直接不算。 */
+    private fun cachedExpiryTargets(
+        ctx: Context,
+        metas: List<TraeAuthStore.AccountMeta>,
+        fromUid: String,
+        now: Long,
+    ): List<ExpiryTarget> {
+        val targets = ArrayList<ExpiryTarget>()
+        for (m in metas) {
+            if (m.uid == fromUid || !m.region.isSupported || isDemoted(m.uid)) continue
+            val c = TraeAuthStore.loadByUid(ctx, m.uid) ?: continue
+            if (c.accessToken.isBlank() || TraeAuthApi.expiredWithin(c.expiresAt, SKEW_SEC)) continue
+            val r = readings[m.uid] ?: continue
+            if (now - r.atMs > EXPIRY_FRESH_MS) continue
+            targets += ExpiryTarget(m.uid, r.value, r.expiresAt, r.soonest)
+        }
+        return targets
     }
 
     /**
@@ -581,5 +837,37 @@ object CreditMonitor {
         check(
             pickTarget(listOf(Target("b", 100, 1_000L), Target("a", 100, 1_000L)), 10) == "a"
         ) { "自检失败：全平时必须按 uid 定序，保证结果稳定" }
+
+        // 临期主动切：严格 EDF、窗口、最低额度、当前必须更晚到期
+        val t0 = 1_000_000L
+        val h = 3_600_000L
+        val win = 48 * h
+        val active = t0 + 72 * h
+        fun et(uid: String, bal: Long, hours: Long, amount: Long) =
+            ExpiryTarget(uid, bal, t0 + hours * h, amount)
+        check(pickExpiryTarget(listOf(et("a", 500, 2, 200)), 0L, 5, 100, t0, win) == null) {
+            "自检失败：当前到期未知不得主动切"
+        }
+        check(pickExpiryTarget(listOf(et("a", 500, 2, 200)), active, 5, 100, t0, win) == "a") {
+            "自检失败：窗口内、额度够、比当前早的应入选"
+        }
+        check(pickExpiryTarget(listOf(et("a", 500, 2, 50)), active, 5, 100, t0, win) == null) {
+            "自检失败：最早一笔剩余低于门槛不得入选"
+        }
+        check(pickExpiryTarget(listOf(et("a", 4, 2, 200)), active, 5, 100, t0, win) == null) {
+            "自检失败：余额不高于阈值不得入选"
+        }
+        check(pickExpiryTarget(listOf(et("a", 500, 50, 200)), active, 5, 100, t0, win) == null) {
+            "自检失败：超出临期窗口不得入选"
+        }
+        check(pickExpiryTarget(listOf(et("late", 900, 4, 900), et("soon", 300, 2, 200)), active, 5, 100, t0, win) == "soon") {
+            "自检失败：到期最早的优先，不按余额排"
+        }
+        check(pickExpiryTarget(listOf(et("sameB", 500, 2, 200), et("sameA", 500, 2, 200)), active, 5, 100, t0, win) == "sameA") {
+            "自检失败：到期/额度全平时按 uid 定序"
+        }
+        check(pickExpiryTarget(listOf(et("same", 500, 2, 200)), t0 + 2 * h + 5 * 60_000L, 5, 100, t0, win) == null) {
+            "自检失败：与当前到期相差不足 15 分钟不得切"
+        }
     }
 }
