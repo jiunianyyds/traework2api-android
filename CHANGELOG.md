@@ -3,6 +3,39 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.50] - 2026-12-10
+`versionName` 0.4.49 → **0.4.50**、`versionCode` 53 → **54**。
+
+修复界面层三处「同一件事、两页各算各的，说法对不上」的显示缺陷。修复前备份标签 `pre-ui-fix-20261210`。
+
+1. **签到状态解析不校验业务码**（`TraeUpstream.kt`）：上游鉴权失败时也回 **HTTP 200**，body 与
+   「未开放签到」同形（实测失效 token：`{"checked_in":false,"code":1001,"enable":false,
+   "message":"...not able to authenticate you..."}`）。`parseCheckin` 只读
+   `checked_in/credits/enable`、不看 `code`，于是把"登录已失效"读成"该账号未开放签到"，
+   还会被 `BatchCheckin` 持久化成上次批量结果 —— 概览页说「今日已签到」、账号页说
+   「未开放签到」就是这么来的。现在 `code != 0` 一律返回 null（= 查不到状态），
+   批量签到改记 `fail`（文案补上"或登录已失效"），`code` 缺失仍按 0 放行。
+2. **账号页签到卡计数口径**（`BatchCheckin.kt` + `MainActivity.kt`）：① `doneToday` 原先直接数
+   `last.results`、不看是不是今天跑的，几天前的结果也会写成「今天已签 N 个」；②「N 个待签」原先是
+   `国服账号数 − 已签数`，把 `disabled`/`unsupported` 也算进去，未开放的号也显示「1 个待签」，
+   还配一个点了必然失败的「一键签到全部账号」。现在收进 `BatchCheckin.todayStats()`：
+   只认今天那一轮，待签只数真能签的（`fail` 仍算，可重试）。
+3. **Token 剩余天数两页不一致**（`MainActivity.kt`）：概览页 `formatExp` 用 `"%.1f"` 四舍五入、
+   账号页 `tokenShortLabel` 用整数除法，同一个 Token 剩 13.99 天时一边「剩 14.0 天」、
+   一边「13天后到期」。现在两页共用 `tokenDaysLeft()`（向下取整，与 `expiryShort` 同一理由）。
+4. **签到卡 `+0` 徽标**（`BatchCheckin.todayStats` + `MainActivity.kt`）：`+积分` 原来只要「今天已签 > 0」就显示，
+   而数字只累加本轮 `ok` 的积分 —— 账号早已签过（`already`）时就显示一枚 `+0`，读起来像"今天领了 0 分"。
+   现在 `todayStats` 多返回一个 `claimed`（只算本轮真领到的），为 0 时整枚 chip 不显示。
+5. **记录页文案与时间**（`MainActivity.kt`）：汇总卡三个数字实际是 `UsageStore` 里的**全部记录**（跨天）口径，
+   标签却写「今日 tokens」；列表是最近 30 条（跨天）却只打 `HH:mm:ss`，旧记录看着像今天的。
+   按"只改文案不改口径"处理：「今日 tokens」→「累计 tokens」、「调用」→「累计调用」、
+   列表标题「调用记录」→「最近调用（最新 30 条）」、跨天记录时间带日期（`MM-dd HH:mm`）、
+   页脚不再声称「仅保留最近 N 条」（那其实是内存缓存条数）。
+6. **自检**：`parseCheckin` 新增 `code=1001 → null` 断言；`todayStats` 新增五条口径断言
+   （非今天不算已签、未开放不算待签、失败仍算待签、无账号全 0、已签不计入 `+积分`）。装机实测：账号页
+   「今天已签 1 个 / 今日已签到」与概览页「今日已签到」一致，Token 两页都是 13 天，`+0` 徽标消失，
+   记录页汇总卡改标「累计 tokens / 累计调用」。
+
 ## [0.4.49] - 2026-12-10
 `versionName` 0.4.48 → **0.4.49**、`versionCode` 52 → **53**。
 

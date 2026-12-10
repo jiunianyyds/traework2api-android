@@ -1609,14 +1609,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * Token 剩余**整天**数（向下取整）。
+     *
+     * 概览页与账号页必须共用这一处：以前两页各算各的（概览 `"%.1f"` 四舍五入、账号页整数除法），
+     * 同一个 Token 剩 13.99 天时一边写「剩 14.0 天」、一边写「13天后到期」。
+     * 取整方向照 `expiryShort` 的理由用**向下**：2.1 天写「3 天」会让用户以为还有整三天。
+     */
+    private fun tokenDaysLeft(expiresAt: Long): Long =
+        (expiresAt - System.currentTimeMillis() / 1000) / 86400
+
     /** Token 剩余时间的短文案（列表行用；「14 天后到期」/「即将过期」）。 */
     private fun tokenShortLabel(expiresAt: Long): String {
         if (expiresAt <= 0L) return "到期未知"
-        val days = (expiresAt - System.currentTimeMillis() / 1000) / 86400
-        return when {
-            days >= 1 -> "${days}天后到期"
-            else -> "即将过期"
-        }
+        val days = tokenDaysLeft(expiresAt)
+        return if (days >= 1) "${days}天后到期" else "即将过期"
     }
 
     /**
@@ -1632,8 +1639,10 @@ class MainActivity : Activity() {
         val supported = metas.count { it.region.isSupported }
         val skipped = metas.size - supported
         val last = BatchCheckin.lastResults(this@MainActivity)
-        val doneToday = last?.results?.count { it.ok || it.status == "already" } ?: 0
-
+        // 计数口径收在 BatchCheckin.todayStats 里（只认今天那一轮、未开放不算待签），
+        // 别在这里自己减 —— 概览页用实时状态，账号页用这份持久化结果，口径错了两边会打架。
+        val stats = BatchCheckin.todayStats(supported, last, BatchCheckin.lastRunToday(this@MainActivity))
+        val doneToday = stats.done
         val card = glassCard {}
         card.addView(row {
             addView(iconBadge("gift", "primary_container", "primary_on_soft"), lp(dp(30), dp(30)))
@@ -1644,11 +1653,12 @@ class MainActivity : Activity() {
                     metas.isEmpty() -> "还没有账号，先登录一个再说"
                     supported == 0 -> "没有支持签到的国服账号"
                     else -> "$supported 个国服账号 · 今天已签 $doneToday 个" +
-                        (if (supported > doneToday) "，${supported - doneToday} 个待签" else "")
+                        (if (stats.pending > 0) "，${stats.pending} 个待签" else "")
                 }).let { it.setPadding(0, dp(2), 0, 0); it })
             }, weighted(start = 10))
-            if (doneToday > 0) addView(chipOk("+${last?.results?.filter { it.ok }?.sumOf { it.credits.coerceAtLeast(0) } ?: 0}"),
-                lp(-2, -2, start = 8))
+            // 只在**本轮真领到积分**时显示这枚 chip：`already`（早就签过）不是这一轮领的，
+            // 算进去会显示 `+0`，读起来像"今天领了 0 分"。
+            if (stats.claimed > 0) addView(chipOk("+${stats.claimed}"), lp(-2, -2, start = 8))
         })
         val batchBtn = glassButton(
             if (BatchCheckin.busy.get()) "签到中…" else if (doneToday in 1 until supported) "补齐剩余账号" else "一键签到全部账号",
@@ -2095,15 +2105,17 @@ class MainActivity : Activity() {
             addView(View(this@MainActivity), lp(-1, dp(84)))
             return@scroll
         }
-        // ---- 今日概览 + 汇总合一张卡（设计稿 records.html 首卡）----
+        // ---- 汇总卡：三个数字都是**累计**口径（不是今日）----
         addView(glassCard(topMargin = 2) {
             val totalTokens = records.sumOf { it.total.toLong() }
             val okCount = records.count { it.ok }
             val rate = if (records.isEmpty()) "—" else "${okCount * 100 / records.size}%"
             addView(row {
-                // 三组数字：今日 tokens（大）/ 调用 / 成功率
-                addView(statColumn(formatTokens(totalTokens), "今日 tokens", Tokens.TEXT_2XL), weighted())
-                addView(statColumn("${records.size}", "调用", Tokens.TEXT_MD), weighted())
+                // 三组数字：累计 tokens（大）/ 累计调用 / 成功率。
+                // ⚠️ 标签必须写「累计」：`records` 是 UsageStore 里的**全部**记录（跨天），
+                // 原来这里写「今日 tokens」是标签在骗人（数据没变，只改文案）。
+                addView(statColumn(formatTokens(totalTokens), "累计 tokens", Tokens.TEXT_2XL), weighted())
+                addView(statColumn("${records.size}", "累计调用", Tokens.TEXT_MD), weighted())
                 addView(statColumn(rate, "成功率", Tokens.TEXT_MD), weighted())
             })
             // 分模型条形（按相对最大那组画，模型一多每条都剩一小截反而看不出差别）
@@ -2124,7 +2136,7 @@ class MainActivity : Activity() {
         })
 
         // ---- 流水：一行一条，一张卡装完 ----
-        addView(sectionRow("调用记录", 0))
+        addView(sectionRow("最近调用（最新 30 条）", 0))
         val listCard = glassCard(topMargin = 0, padH = 0, padV = 0) {}
         // 取最近 30 条（旧记录继续留在磁盘上，不给 UI 装太多行）
         records.asReversed().take(30).forEachIndexed { i, r ->
@@ -2133,13 +2145,27 @@ class MainActivity : Activity() {
                 if (r.errorType.isNotBlank()) append(" · ${r.errorType}")
             }
             val row = ListRow.record(this@MainActivity, r.ok, r.model.ifBlank { "?" }, detail,
-                SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(r.ts)))
+                recordTimeLabel(r.ts))
             row.showDivider(i > 0)
             listCard.addView(row, LinearLayout.LayoutParams(-1, -2))
         }
         addView(listCard)
-        addView(captionText("仅保留最近 ${UsageStore.all(this@MainActivity).size} 条 · 清空不影响账号")
+        addView(captionText("显示最新 30 条（共 ${records.size} 条记录）· 清空不影响账号")
             .apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(90)); layoutParams = lp(-1, -2, top = 0) })
+    }
+
+    /**
+     * 记录行的时间标签：今天的只给时分秒，**更早的带日期**。
+     *
+     * 原来一律 `HH:mm:ss`，而列表是"最近 30 条"（跨天），几天前的记录看着就像今天的。
+     */
+    private fun recordTimeLabel(ts: Long): String {
+        val now = java.util.Calendar.getInstance()
+        val t = java.util.Calendar.getInstance().apply { timeInMillis = ts }
+        val sameDay = now.get(java.util.Calendar.YEAR) == t.get(java.util.Calendar.YEAR) &&
+            now.get(java.util.Calendar.DAY_OF_YEAR) == t.get(java.util.Calendar.DAY_OF_YEAR)
+        val pattern = if (sameDay) "HH:mm:ss" else "MM-dd HH:mm"
+        return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(ts))
     }
 
     /** 一列统计数字（数值 + 标签），对齐设计稿 records.html 的三列。 */
@@ -3950,8 +3976,9 @@ class MainActivity : Activity() {
     private fun formatExp(epochSec: Long): String {
         val tf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         val s = tf.format(Date(epochSec * 1000))
-        val remainDays = (epochSec - System.currentTimeMillis() / 1000) / 86400.0
-        val label = if (remainDays >= 1) "剩 ${"%.1f".format(remainDays)} 天" else "即将过期"
+        // 与账号页同一口径（tokenDaysLeft），别再自己算小数天
+        val days = tokenDaysLeft(epochSec)
+        val label = if (days >= 1) "剩 $days 天" else "即将过期"
         return "$s（$label）"
     }
 

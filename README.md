@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.49-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.50-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -61,6 +61,8 @@
   不再弹回顶部，也不会先闪一帧页首；真正切 Tab / 从二级页返回仍从页首开始
 - **国内服新协议**（0.4.49）：上游废弃旧聊天端点（统一 4011）后迁移到 remote/v1 三段式，
   多轮历史拍平进 query 保持上下文，云端 harness 内部工具不透传；国际服协议不变
+- **界面显示口径统一**（0.4.50）：签到状态解析校验业务码（登录失效不再被读成「未开放签到」）、
+  账号页「今天已签 / 待签」只认今天那一轮且未开放账号不算待签、Token 剩余天数两页同一算法
 - **账号备份**：全部账号导出成一个 JSON（**导出前可勾选**带哪几个），换设备后在新机导入即可，
   不用重新登录；导入会先列「新增 / 更新 / 跳过」再让你确认，不会覆盖本机更新过的凭据
 - **模型表**：从上游拉真实模型清单，本地持久化，重启不丢，客户端随时可拉
@@ -76,7 +78,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （点开直接是当前最新公开发布，最新公开为 **v0.4.48**；v0.4.49 可按下方「构建自己编译」自编译），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （点开直接是当前最新公开发布，最新公开为 **v0.4.48**；v0.4.49 / v0.4.50 可按下方「构建自己编译」自编译），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；
 4. 把 `http://127.0.0.1:8787/v1`（同机客户端）或概览页显示的局域网地址

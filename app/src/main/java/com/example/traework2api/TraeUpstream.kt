@@ -458,16 +458,27 @@ object TraeUpstream {
         code == 0 && after != null && after.checkedIn && before?.checkedIn != true
 
     /**
-     * 把上游 status 的 JSON 解析成 [CheckinStatus]。
+     * 把上游 status 的 JSON 解析成 [CheckinStatus]；**业务失败返回 null**（= 查不到状态）。
      *
      * 抽出来单独一个函数是为了**能自检**（`fetchCheckin` 要发网络请求，自检里不能打上游）。
      * 回落规则：字段缺失按 `false`/`0` 处理，**不抛异常** —— 上游多给/少给字段不该让页面崩。
+     *
+     * ⚠️ **必须先看 `code`**：上游鉴权失败时也回 **HTTP 200**，body 和"未开放签到"长得一模一样
+     * （2026-12-10 实测失效 token：`{"checked_in":false,"code":1001,"enable":false,
+     * "message":"We're sorry, but we are not able to authenticate you..."}`）。
+     * 不看 code 就会把"登录已失效"读成"该账号未开放签到"，还会被 BatchCheckin 持久化成
+     * 上次批量结果 —— 概览页说「今日已签到」、账号页说「未开放签到」就是这么来的。
+     *
+     * `code` 缺失按 0 放行：上游少字段仍要能解析（自检里的 `{}` 用例）。
      */
-    internal fun parseCheckin(root: JSONObject): CheckinStatus = CheckinStatus(
-        checkedIn = root.optBoolean("checked_in", false),
-        credits = root.optLong("credits", 0),
-        enable = root.optBoolean("enable", false),
-    )
+    internal fun parseCheckin(root: JSONObject): CheckinStatus? {
+        if (root.optInt("code", 0) != 0) return null
+        return CheckinStatus(
+            checkedIn = root.optBoolean("checked_in", false),
+            credits = root.optLong("credits", 0),
+            enable = root.optBoolean("enable", false),
+        )
+    }
 
     /**
      * 拉上游真实模型表（`get_detail_param`，照抄 reference/traework2api 的 FetchModels）。
@@ -741,17 +752,25 @@ object TraeUpstream {
         val real = parseCheckin(JSONObject(
             """{"checked_in":true,"code":0,"credits":150,"did_checked_in":false,""" +
                 """"enable":true,"extra_credits":50,"message":"success"}"""
-        ))
+        )) ?: throw IllegalStateException("自检失败：code=0 的正常返回不该解析失败")
         check(real.checkedIn) { "自检失败：checked_in=true 应解析为已签" }
         check(real.credits == 150L) { "自检失败：credits 应解析为 150" }
         check(real.enable) { "自检失败：enable=true 应解析为开放签到" }
         // 未签 + 未开放：两个布尔必须各自独立解析（混了会让按钮该灰的时候可点）
         val fresh = parseCheckin(JSONObject("""{"checked_in":false,"enable":false,"credits":100}"""))
+            ?: throw IllegalStateException("自检失败：无 code 字段应按 0 放行")
         check(!fresh.checkedIn && !fresh.enable) { "自检失败：未签/未开放应都为 false" }
         check(fresh.credits == 100L) { "自检失败：未签时 credits 仍应解析" }
         // 字段缺失不许崩（上游加字段/少字段都要活）
         val empty = parseCheckin(JSONObject("{}"))
+            ?: throw IllegalStateException("自检失败：字段缺失应回落而非判失败")
         check(!empty.checkedIn && !empty.enable && empty.credits == 0L) { "自检失败：字段缺失应回落而非抛异常" }
+        // 业务失败必须判"查不到状态"：失效 token 的真实返回（2026-12-10 实测）带 enable:false，
+        // 不看 code 就会被读成"该账号未开放签到"并持久化 —— 概览与账号页自相矛盾的根因。
+        check(parseCheckin(JSONObject(
+            """{"checked_in":false,"code":1001,"enable":false,""" +
+                """"message":"We're sorry, but we are not able to authenticate you."}"""
+        )) == null) { "自检失败：code=1001 必须判为查不到状态，不许读成未开放签到" }
 
         // 签到成功的判据是「成功码 AND 状态跃迁」的**合取**，两个方向都要钉住：
         // 只会 code → 被"HTTP 200 + 业务拒绝"骗；只看跃迁 → 把 code=9004 的

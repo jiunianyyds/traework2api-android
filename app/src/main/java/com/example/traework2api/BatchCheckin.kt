@@ -265,8 +265,10 @@ object BatchCheckin {
                     "取不到有效 token（已过期且无法自动续期），需重新登录")
             }
             // 先查状态再决定发不发 claim（照抄单账号路径的纪律）
+            // fetchCheckin 也会因上游业务失败（code!=0，如 token 失效回 1001）返回 null，
+            // 所以这里的 null 不只是"网络不通" —— 文案把登录失效也说出来，别让用户以为是网断了。
             val before = TraeUpstream.fetchCheckin(token, meta.uid, reg)
-                ?: return PerAccount(meta.uid, name, "fail", -1, "拉取签到状态失败（网络或上游异常）")
+                ?: return PerAccount(meta.uid, name, "fail", -1, "拉取签到状态失败（网络/上游异常，或登录已失效需重新登录）")
             if (before.checkedIn) return PerAccount(meta.uid, name, "already", before.credits, "")
             if (!before.enable) return PerAccount(meta.uid, name, "disabled", -1, "该账号未开放签到")
             val code = TraeUpstream.claimCheckin(token, meta.uid, reg)
@@ -376,6 +378,29 @@ object BatchCheckin {
     /** 上次批量是否就是今天跑的（UI 上"今天已批量签到"的判据）。 */
     fun lastRunToday(ctx: Context): Boolean = prefs(ctx).getString(KEY_LAST_RUN_DATE, null) == today()
 
+    /** 账号页「今天已签 M 个，N 个待签」的计数。 */
+    data class TodayStats(val done: Int, val pending: Int, val claimed: Long)
+
+    /**
+     * 账号页那一行的计数（纯计算，自检钉住口径）。
+     *
+     * 两个口径都是 2026-12-10 界面自相矛盾后收紧的，别退回旧算法：
+     *  - **只认今天跑的那一轮**：[last] 是"上一次"批量，可能是几天前的；把旧结果写成
+     *    「今天已签 N 个」就是骗人（概览页用实时状态，账号页用这份持久化结果，两边会打架）。
+     *  - **待签只数真能签的**：`disabled`（上游未开放）/ `unsupported`（非国服）永远签不上，
+     *    算进待签等于催用户去点一个必然失败的按钮。`fail` 仍算待签（可以重试）。
+     *
+     * [claimed] 只算**本轮真领到的**（`ok`）：`already` 是早就签过、不是这一轮领的，
+     * 把它算进去会显示一枚 `+0`，读起来像"今天领了 0 分"。
+     */
+    fun todayStats(supported: Int, last: BatchResult?, ranToday: Boolean): TodayStats {
+        if (!ranToday || last == null) return TodayStats(0, supported.coerceAtLeast(0), 0L)
+        val done = last.results.count { it.ok || it.status == "already" }
+        val blocked = last.results.count { it.status == "disabled" || it.status == "unsupported" }
+        val claimed = last.results.filter { it.ok }.sumOf { it.credits.coerceAtLeast(0) }
+        return TodayStats(done, (supported - done - blocked).coerceAtLeast(0), claimed)
+    }
+
     private fun toJson(list: List<PerAccount>): JSONArray = JSONArray().apply {
         list.forEach { r ->
             put(JSONObject()
@@ -442,5 +467,19 @@ object BatchCheckin {
         check(BatchResult(listOf(PerAccount("a", "甲", "already", 1, "")), "2026-01-01").allOk) { "自检失败：已签应判 allOk" }
         check(BatchResult(listOf(PerAccount("a", "甲", "fail", -1, "x")), "2026-01-01").allOk.not()) { "自检失败：有失败不应判 allOk" }
         check(BatchResult(emptyList(), "2026-01-01").allOk.not()) { "自检失败：空结果不应判 allOk（避免空账号时误去重）" }
+
+        // 账号页计数：只认今天那一轮；未开放/不支持不算待签（否则界面上「1 个待签」配「未开放签到」）
+        val lastRun = BatchResult(
+            listOf(PerAccount("a", "甲", "ok", 100, ""), PerAccount("b", "乙", "disabled", -1, "")),
+            "2026-01-01",
+        )
+        check(todayStats(2, lastRun, true) == TodayStats(1, 0, 100L)) { "自检失败：未开放的账号不该算待签" }
+        check(todayStats(2, lastRun, false) == TodayStats(0, 2, 0L)) { "自检失败：非今天的结果不该算今天已签" }
+        check(todayStats(1, BatchResult(listOf(PerAccount("a", "甲", "fail", -1, "x")), "2026-01-01"), true)
+            == TodayStats(0, 1, 0L)) { "自检失败：失败的账号仍应算待签（可重试）" }
+        check(todayStats(0, null, true) == TodayStats(0, 0, 0L)) { "自检失败：无账号时计数应全 0" }
+        // claimed 只算本轮真领到的：全是 already（早就签过）时必须是 0，否则会显示一枚 +0
+        check(todayStats(1, BatchResult(listOf(PerAccount("a", "甲", "already", 100, "")), "2026-01-01"), true)
+            == TodayStats(1, 0, 0L)) { "自检失败：已签不是本轮领的，不该计入 +积分" }
     }
 }
