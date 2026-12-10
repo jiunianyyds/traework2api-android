@@ -10,7 +10,11 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * 国际服（SG）聊天上游 —— **session 式协议**，与国内服完全不同。
+ * session 式聊天上游（remote/v1 三段式）—— 国际服（SG）与国内服（CN）共用。
+ *
+ * CN 于 2026-12-10 迁入：旧 `llm_utils_chat` 被服务端废弃（统一 4011 限流拒绝，
+ * 与账号/设备/IP 无关，同账号新协议实测完整成功），官方客户端已改走 remote/v1。
+ * 区域差异收敛在 [Cfg]（host / region 头 / agent_type / 历史拍平），其余流程共用。
  *
  * 协议来源：**浏览器 Network 实证抓包**（work.trae.ai 发消息时的真实请求），
  * 不是第三方逆向文档（那份文档此处已过时：它写 `query` 是对象、`agent_type=solo_agent_remote`，
@@ -48,8 +52,29 @@ import java.util.concurrent.TimeUnit
  */
 object TraeIntlUpstream {
 
-    private const val HOST = "https://core-normal.trae.ai"
     private const val EP_SESSIONS = "/api/remote/v1/chat_sessions"
+
+    /**
+     * 区域协议参数。两区域三段式形状相同，只这组常量不同（CN 值 2026-12-10 实测）。
+     * [embedHistory]：CN 网关客户端每轮发全量 messages，而新协议不接收历史
+     * （塞 content 实测 400/不生成），只能拍平进 query 文本（实测能据历史正确回答）。
+     */
+    data class Cfg(
+        val host: String,
+        val userRegion: String,
+        /** null = 不带 Origin/Referer（CN 实测不需要）。 */
+        val origin: String?,
+        val agentType: String,
+        val scope: String,
+        val appVersion: String,
+        val appLanguage: String,
+        val embedHistory: Boolean,
+    )
+
+    val INTL = Cfg("https://core-normal.trae.ai", "US", "https://work.trae.ai",
+        "solo_work_remote", "marscode-us", "1.0.0.63", "en", false)
+    val CN = Cfg("https://trae-api-cn.mchost.guru", "CN", null,
+        "solo_agent", "marscode-cn", "20261124", "zh-cn", true)
 
     /** 与账号区域无关；国际服 web 端固定用这组头。 */
     private const val UA_WEB =
@@ -60,18 +85,19 @@ object TraeIntlUpstream {
         .readTimeout(180, TimeUnit.SECONDS)   // 事件流是长连接，读超时必须够长
         .build()
 
-    /** 国际服 web 端通用请求头（各步共用）。 */
-    private fun headers(url: String, token: String): Request.Builder =
-        Request.Builder().url(url)
+    /** web 端通用请求头（各步共用；区域差异见 [Cfg]）。 */
+    private fun headers(url: String, token: String, cfg: Cfg): Request.Builder {
+        val b = Request.Builder().url(url)
             .header("Authorization", "Cloud-IDE-JWT $token")
             .header("X-Trae-Client-Type", "web")
-            .header("x-user-region", "US")
-            .header("Origin", "https://work.trae.ai")
-            .header("Referer", "https://work.trae.ai/")
+            .header("x-user-region", cfg.userRegion)
             .header("User-Agent", UA_WEB)
+        if (cfg.origin != null) b.header("Origin", cfg.origin).header("Referer", "${cfg.origin}/")
+        return b
+    }
 
-    private fun postJson(url: String, token: String, body: String): Request =
-        headers(url, token)
+    private fun postJson(url: String, token: String, body: String, cfg: Cfg): Request =
+        headers(url, token, cfg)
             .post(body.toRequestBody("application/json".toMediaType()))
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/plain, */*")
@@ -105,6 +131,40 @@ object TraeIntlUpstream {
     }
 
     /**
+     * 全量 messages 拍平成单条 query 文本（仅 [Cfg.embedHistory] 区域用）。
+     * 单条 user 原样透传不加包装；带 system/历史时加角色标记，
+     * 让模型分得清指令与历史（实测：能据历史正确回答「我叫什么」）。
+     * assistant 的 tool_calls 拍成 [call name args] 文本，不丢工具上下文。
+     */
+    private fun conversationText(src: JSONObject): String {
+        val msgs = src.optJSONArray("messages") ?: return ""
+        val sb = StringBuilder()
+        var n = 0
+        for (i in 0 until msgs.length()) {
+            val m = msgs.optJSONObject(i) ?: continue
+            val text = flattenContent(m)
+            val tools = m.optJSONArray("tool_calls")
+            val toolNote = if (tools != null) {
+                val t = StringBuilder()
+                for (j in 0 until tools.length()) {
+                    val fn = tools.optJSONObject(j)?.optJSONObject("function") ?: continue
+                    t.append("[call ").append(fn.optString("name", ""))
+                        .append(" ").append(fn.optString("arguments", "")).append("]")
+                }
+                t.toString()
+            } else ""
+            val body = listOf(text, toolNote).filter { it.isNotEmpty() }.joinToString(" ")
+            if (body.isEmpty()) continue
+            if (n > 0) sb.append("\n\n")
+            sb.append(m.optString("role", "")).append(": ").append(body)
+            n++
+        }
+        if (n == 0) return ""
+        if (n == 1) return sb.substring(sb.indexOf(": ") + 2)
+        return "（以下为系统指令与历史对话，请据此回答，最后一条 user 消息是当前问题）\n\n$sb"
+    }
+
+    /**
      * 会话记忆：按「系统提示 + 首条 user」指纹指向一个 `chat_session_id`，**意图**用于多轮续聊。
      *
      * ⚠️ **实测（2026-09-23）：这条路目前走不通，等同于未生效。**
@@ -123,7 +183,7 @@ object TraeIntlUpstream {
     private val sessions = ConcurrentHashMap<String, String>()
     private const val SESSIONS_MAX = 32
 
-    private fun sessionKey(prepared: JSONObject): String {
+    private fun sessionKey(prepared: JSONObject, cfg: Cfg = INTL): String {
         val msgs = prepared.optJSONArray("messages") ?: return ""
         val sys = StringBuilder()
         var firstUser = ""
@@ -134,7 +194,8 @@ object TraeIntlUpstream {
             if (role == "user" && firstUser.isEmpty()) { firstUser = flattenContent(m); break }
         }
         if (firstUser.isBlank()) return ""
-        return ("$sys\u0000$firstUser").take(512)
+        // host 进 key：CN/SG 同对话指纹不能串到对方区域的会话上
+        return ("${cfg.host}\u0000$sys\u0000$firstUser").take(512)
     }
 
     private fun rememberSession(key: String, sid: String) {
@@ -176,23 +237,24 @@ object TraeIntlUpstream {
         uid: String,
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
+        cfg: Cfg = INTL,
     ) {
-        val userText = promptOf(prepared)
+        val userText = if (cfg.embedHistory) conversationText(prepared) else promptOf(prepared)
         if (userText.isBlank()) {
             out(TraeUpstream.errorFrame("请求里没有 user 消息内容", "invalid_request_error"))
             onResult(null, "intl:empty_user_message")
             return
         }
         val model = prepared.optString("model", "").trim()
-        val key = sessionKey(prepared)
+        val key = sessionKey(prepared, cfg)
         val reuse = sessions[key]      // 命中的话：续聊同一个会话，历史才接得上
 
         // ---------- ① 建会话（带 tools 失败就摘掉重试一次，工具字段是尽力而为） ----------
-        val body = createBody(userText, model, uid, reuse ?: "")
+        val body = createBody(userText, model, uid, reuse ?: "", cfg)
         val ts = toolSetting(prepared)
         val created: Pair<String, String>
         try {
-            created = createSession(body, ts, traeToken)
+            created = createSession(body, ts, traeToken, cfg)
         } catch (e: Exception) {
             out(TraeUpstream.errorFrame("国际服建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
             onResult(null, "intl_create:exception")
@@ -215,7 +277,7 @@ object TraeIntlUpstream {
         // ---------- ② commit（少了它模型不会生成） ----------
         try {
             val cb = JSONObject().put("title", userText.take(80)).toString()
-            client.newCall(postJson("$HOST$EP_SESSIONS/$sid/commit", traeToken, cb)).execute().use { r ->
+            client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg)).execute().use { r ->
                 if (!r.isSuccessful) {
                     val t = r.body?.string().orEmpty()
                     out(TraeUpstream.errorFrame("国际服 commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
@@ -230,7 +292,7 @@ object TraeIntlUpstream {
         }
 
         // ---------- ③ 订阅事件流 ----------
-        val evReq = headers("$HOST$EP_SESSIONS/$sid/events?reply_to_message_id=$mid", traeToken)
+        val evReq = headers("${cfg.host}$EP_SESSIONS/$sid/events?reply_to_message_id=$mid", traeToken, cfg)
             .get()
             .header("Accept", "text/event-stream")
             .build()
@@ -254,17 +316,17 @@ object TraeIntlUpstream {
      * 建会话。返回 `(sid, mid)`；建会话**失败**时返回 `(HTTP码字符串, NO_SESSION)`。
      * `toolSetting` 是未实测的尽力字段：带了它被拒 → 摘掉重试一次（保证聊天本身不受影响）。
      */
-    private fun createSession(body: String, toolSetting: String?, token: String): Pair<String, String> {
-        val first = tryCreate("$HOST$EP_SESSIONS", token, body, toolSetting)
+    private fun createSession(body: String, toolSetting: String?, token: String, cfg: Cfg): Pair<String, String> {
+        val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg)
         val r = if (first.second != NO_SESSION || toolSetting == null) first
-                else tryCreate("$HOST$EP_SESSIONS", token, body, null)
+                else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg)
         return r
     }
 
-    private fun tryCreate(url: String, token: String, body: String, toolSetting: String?): Pair<String, String> {
+    private fun tryCreate(url: String, token: String, body: String, toolSetting: String?, cfg: Cfg): Pair<String, String> {
         val payload = if (toolSetting == null) body
                       else JSONObject(body).put("tool_plus_setting", toolSetting).toString()
-        client.newCall(postJson(url, token, payload)).execute().use { it ->
+        client.newCall(postJson(url, token, payload, cfg)).execute().use { it ->
             val t = it.body?.string().orEmpty()
             if (!it.isSuccessful) return it.code.toString() to NO_SESSION
             val data = JSONObject(t).optJSONObject("data")
@@ -284,7 +346,7 @@ object TraeIntlUpstream {
      * 但事件流只回一个 `status_changed new_status=6` 就结束，**模型完全不生成**（无 plan_item）。
      * 改回空数组立刻恢复正常。所以**上下文只能靠复用 `chat_session_id`**，不能靠回传 messages。
      */
-    private fun createBody(userText: String, model: String, uid: String, sessionId: String): String {
+    private fun createBody(userText: String, model: String, uid: String, sessionId: String, cfg: Cfg = INTL): String {
         // query 是 **JSON 字符串**（不是对象）：[{"type":"text","data":{"content":"..."}}]
         val query = JSONArray().put(
             JSONObject().put("type", "text")
@@ -292,12 +354,12 @@ object TraeIntlUpstream {
         ).toString()
         val common = JSONObject()
             .put("language", "zh-cn")
-            .put("app_language", "en")
+            .put("app_language", cfg.appLanguage)
             .put("quality", "stable")
-            .put("app_version", "1.0.0.63")
+            .put("app_version", cfg.appVersion)
             .put("biz_user_id", uid)
             .put("user_unique_id", uid)
-            .put("scope", "marscode-us")
+            .put("scope", cfg.scope)
             .put("tenant", "marscode")
             .put("solo_chat_mode", "work")
             .put("user_identity", "Free")
@@ -310,8 +372,8 @@ object TraeIntlUpstream {
             .put("content", JSONArray())          // ⚠️ 必须留空，见本函数注释
             .put("query", query)
             .put("model_name", model)             // 空串=服务端按 model_selection_strategy 自动选
-            .put("agent_id", "solo_work_remote")
-            .put("agent_type", "solo_work_remote")
+            .put("agent_id", cfg.agentType)
+            .put("agent_type", cfg.agentType)
             .put("model_selection_strategy", "auto")
             .put("common_params", common)
         return JSONObject()
@@ -415,6 +477,9 @@ object TraeIntlUpstream {
 
     private enum class Kind { OUTPUT, USAGE, DONE, ERROR, IGNORE }
 
+    /** 云端 harness 内部工具名（实测 CN 流里出现）：不下发给 OpenAI 客户端，见 handleEvent。 */
+    private val HARNESS_TOOLS = setOf("EnvironmentSetup", "finish")
+
     private class Parsed(
         val kind: Kind,
         val content: String = "",
@@ -444,13 +509,23 @@ object TraeIntlUpstream {
                 val thought = (raw.opt("thought") as? String).orEmpty()
                 val reasoning = (raw.opt("reasoning_content") as? String).orEmpty()
                 val info = raw.optJSONObject("tool_call_info")
-                val toolName = (info?.opt("name") as? String).orEmpty().trim()
+                var toolName = (info?.opt("name") as? String).orEmpty().trim()
                 val toolArgs = (info?.opt("params") as? String)
                     ?: info?.opt("params")?.takeIf { it != JSONObject.NULL }?.toString()
                     ?: "{}"
+                // 新协议自带云端工作区 harness 工具（EnvironmentSetup/finish 等），不是客户端
+                // 工具：透传成 tool_calls 会让 OpenAI 客户端去执行不存在的工具。finish 的
+                // params.summary 是最终回复兜底（thought 为空时用，实测 CN 有值）。
+                var content = thought
+                if (toolName in HARNESS_TOOLS) {
+                    if (toolName == "finish" && content.isEmpty()) {
+                        content = (info?.optJSONObject("params")?.opt("summary") as? String).orEmpty()
+                    }
+                    toolName = ""
+                }
                 // 有工具名就一定要下发，哪怕 thought/reasoning 都是空
-                if (thought.isEmpty() && reasoning.isEmpty() && toolName.isEmpty()) Parsed(Kind.IGNORE)
-                else Parsed(Kind.OUTPUT, content = thought, reasoning = reasoning,
+                if (content.isEmpty() && reasoning.isEmpty() && toolName.isEmpty()) Parsed(Kind.IGNORE)
+                else Parsed(Kind.OUTPUT, content = content, reasoning = reasoning,
                             toolName = toolName, toolArgs = toolArgs)
             }
             "token_usage" -> Parsed(Kind.USAGE, usage = raw)
@@ -566,5 +641,34 @@ object TraeIntlUpstream {
         check(tc.optString("type") == "function") { "自检失败：tool_call.type 必须是 function" }
         check(tc.getJSONObject("function").optString("name") == "finish") { "自检失败：tool_call 名字错" }
         check(tc.has("index") && tc.has("id")) { "自检失败：tool_call 必须带 index 与 id" }
+
+        // ---- CN 历史拍平：单条 user 原样透传；多条带角色标记且最后一条 user 在末尾 ----
+        val single = JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("role", "user").put("content", "你好")))
+        check(conversationText(single) == "你好") { "自检失败：单条 user 应原样透传不加包装" }
+        val hist = JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("role", "system").put("content", "你是翻译"))
+            .put(JSONObject().put("role", "user").put("content", "我叫小明"))
+            .put(JSONObject().put("role", "assistant").put("content", "你好小明"))
+            .put(JSONObject().put("role", "user").put("content", "我叫什么")))
+        val ht = conversationText(hist)
+        check(ht.contains("system: 你是翻译") && ht.contains("user: 我叫小明") &&
+            ht.endsWith("user: 我叫什么")) { "自检失败：历史拍平应带角色标记且当前问题在末尾" }
+        check(conversationText(JSONObject()).isEmpty()) { "自检失败：无 messages 应返回空串" }
+
+        // ---- harness 内部工具不透传；finish 的 summary 兜底正文 ----
+        val fin = handleEvent("plan_item",
+            """{"thought":"","reasoning_content":"","tool_call_info":{"name":"finish","params":{"summary":"在线"}}}""")
+        check(fin != null && fin.kind == Kind.OUTPUT && fin.content == "在线" && fin.toolName.isEmpty()) {
+            "自检失败：finish 应转成兜底正文而不是 tool_call"
+        }
+        val env = handleEvent("plan_item",
+            """{"thought":"","reasoning_content":"","tool_call_info":{"name":"EnvironmentSetup","params":{}}}""")
+        check(env == null || env.kind == Kind.IGNORE) { "自检失败：EnvironmentSetup 不应下发" }
+
+        // ---- 区域配置：CN 拍平历史、INTL 不拍平；host 不串 ----
+        check(CN.embedHistory && !INTL.embedHistory) { "自检失败：历史拍平开关区域配错" }
+        check(CN.host != INTL.host && CN.userRegion == "CN") { "自检失败：CN/INTL host 或 region 配错" }
+        check(sessionKey(single, CN) != sessionKey(single, INTL)) { "自检失败：会话 key 必须按区域隔离" }
     }
 }

@@ -7,18 +7,14 @@ import okhttp3.Request.Builder
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
- * 阶段2第3步：真实 Trae 上游转发。
+ * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
+ * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
- * 职责：把已改写成 Trae 格式的请求体 POST 到 Trae 官方代理，读回 Trae 的 SSE 流，
- * 逐条 `output`/`token_usage`/`done`/`error` 事件转换成 OpenAI chat.completion.chunk SSE，
- * 通过回调 [out] 逐块 (data: {...}\n\n) 交给调用方写出。
- *
- * 所有常量与字段映射均对齐 reference/traework2api（已实测）。
+ * 聊天转发统一委托 [TraeIntlUpstream]（remote/v1 三段式，CN/SG 共用，见该文件）。
+ * 旧 CN `llm_utils_chat` 单 POST 协议已于 2026-12-10 被服务端废弃（统一 4011），相关解析代码已删。
  * 注意：traeToken 绝不落日志/源码/Git。
  */
 object TraeUpstream {
@@ -37,7 +33,6 @@ object TraeUpstream {
     private val AGENT_HOST: String get() = region.agentHost
     private val UG_HOST: String get() = region.ugHost
 
-    const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
@@ -804,119 +799,11 @@ object TraeUpstream {
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
-        // 区域分派：两个区域都已支持聊天，但协议完全不同 ——
-        //   CN：单次 POST llm_utils_chat
-        //   SG：建会话 → commit → 订阅 events 三段式（见 TraeIntlUpstream）
-        if (region != TraeRegion.CN) {
-            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult)
-            return
-        }
-        val req = Request.Builder()
-            .url(region.agentHost + EP_CHAT)
-            .post(prepared.toString().toRequestBody("application/json".toMediaType()))
-            .solo(traeToken, stream = true, uid = uid, region = region)
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val err = (resp.body?.string() ?: "").take(200)
-                out(errorFrame("upstream http ${resp.code}: $err", "http_${resp.code}"))
-                onResult(null, "http:${resp.code}")
-                return
-            }
-            val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-            streamSse(br, out, onResult)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
-    // ------------------------------------------------------------------
-
-    private fun streamSse(br: BufferedReader, out: (String) -> Unit, onResult: (JSONObject?, String?) -> Unit) {
-        val id = "chatcmpl-${System.currentTimeMillis()}"
-        var pendingUsage: JSONObject? = null
-        var lastUsage: JSONObject? = null
-        var sawDone = false
-        var settled = false
-        /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
-        var sawToolCall = false
-        val ev = SseState()
-
-        fun settle(usage: JSONObject?, err: String?) {
-            if (!settled) { settled = true; onResult(usage, err) }
-        }
-
-        fun writeChunk(delta: JSONObject, finish: String?) {
-            val choice = JSONObject().put("index", 0)
-            if (finish != null) choice.put("finish_reason", finish)
-            val chunk = JSONObject()
-                .put("id", id)
-                .put("object", "chat.completion.chunk")
-                .put("created", System.currentTimeMillis() / 1000)
-                .put("model", "")
-                .put("choices", JSONArray().put(choice))
-            choice.put("delta", delta)
-            if (pendingUsage != null) { chunk.put("usage", pendingUsage); pendingUsage = null }
-            out("data: ${chunk.toString()}\n\n")
-        }
-        fun writeDONE() = out("data: [DONE]\n\n")
-
-        while (true) {
-            val line = br.readLine() ?: break
-            val v = ev.scan(line) ?: continue
-            when (v.event) {
-                "output" -> {
-                    val delta = JSONObject()
-                    if (v.response.isNotEmpty()) delta.put("content", v.response)
-                    if (v.reasoning.isNotEmpty()) delta.put("reasoning_content", v.reasoning)
-                    if (v.toolCallsRaw != null) {
-                        val tc = stripSoloTools(v.toolCallsRaw!!)
-                        if (tc != null) { delta.put("tool_calls", tc); sawToolCall = true }
-                    }
-                    if (delta.length() > 0) writeChunk(delta, null)
-                }
-                "token_usage" -> { pendingUsage = v.usage; lastUsage = v.usage }
-                "done" -> {
-                    // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
-                    // 这里是 "tool_calls" —— 客户端（Claude Code/Cursor）靠它决定「该执行工具了」，
-                    // 收到 "stop" 会直接结束对话、工具永不执行。有 tool_calls 就归一为 "tool_calls"。
-                    val fin = if (sawToolCall) "tool_calls" else v.finishReason
-                    writeChunk(JSONObject(), fin); writeDONE(); sawDone = true; settle(lastUsage, null)
-                }
-                "error" -> {
-                    out(errorFrame("solo error code=${v.errorCode} msg=${v.errorMessage}", "solo_${v.errorCode}"))
-                    sawDone = true; settle(null, "solo:${v.errorCode}")
-                }
-            }
-        }
-        if (!sawDone) { writeDONE(); settle(null, "interrupted") } // 上游中断幂等兜底
-    }
-
-    private fun stripSoloTools(raw: Any): JSONArray? {
-        val arr = when (raw) {
-            is JSONArray -> raw
-            is JSONObject -> JSONArray().put(raw)
-            else -> return null
-        }
-        val out = JSONArray()
-        for (i in 0 until arr.length()) {
-            val call = arr.optJSONObject(i) ?: continue
-            if (!call.isNull("function_call")) {
-                call.put("function", call.get("function_call"))
-                call.remove("function_call")
-            }
-            val fn = call.optJSONObject("function")
-            if (fn != null) { fn.remove("namespace"); fn.remove("partial_arguments") }
-            // 上游按 OpenAI 那样**分片**下发 tool_calls：首帧带 id/type/name，
-            // 后续帧只带 index + arguments 片段（实测）。后续帧里上游会给空的 id/type/name，
-            // 空字符串不是合法 OpenAI 分片内容（客户端可能当成"另一个工具"或覆盖首帧），去掉。
-            if (call.optString("id", "").isEmpty()) call.remove("id")
-            if (call.optString("type", "").isEmpty()) call.remove("type")
-            if (fn != null && fn.optString("name", "").isEmpty()) fn.remove("name")
-            out.put(call)
-        }
-        return out
+        // 区域分派：两区域都走 session 式三段式（remote/v1，见 TraeIntlUpstream）。
+        // CN 旧 llm_utils_chat 于 2026-12-10 被服务端废弃（统一 4011，与账号/设备/IP 无关，
+        // 同账号新协议实测完整成功），故 CN 也迁入新协议，仅 Cfg 常量不同。
+        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult,
+            if (region == TraeRegion.CN) TraeIntlUpstream.CN else TraeIntlUpstream.INTL)
     }
 
     /**
@@ -930,67 +817,4 @@ object TraeUpstream {
         "data: " + JSONObject()
             .put("error", JSONObject().put("message", msg).put("type", "api_error").put("code", code))
             .toString() + "\n\ndata: [DONE]\n\n"
-
-    // ------------------------------------------------------------------
-    // SSE 行状态机（复刻 solosse.go::sseState + scanLine + ParseSOLOLine）
-    // ------------------------------------------------------------------
-
-    private class SseResult {
-        var event = ""
-        var response = ""
-        var reasoning = ""
-        var toolCallsRaw: Any? = null
-        var usage: JSONObject? = null
-        var finishReason = ""
-        var errorCode = 0L
-        var errorMessage = ""
-    }
-
-    private class SseState {
-        var event = ""
-        var data = StringBuilder()
-
-        fun reset() { event = ""; data.setLength(0) }
-
-        /** 逐行喂入；仅当一行事件闭合（空行）时返回结果，否则 null。 */
-        fun scan(line: String): SseResult? {
-            when {
-                line.isEmpty() -> {
-                    if (event.isEmpty()) { reset(); return null }
-                    val r = parse(event, data.toString())
-                    reset()
-                    return r
-                }
-                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                line.startsWith("data:") -> data.append(line.removePrefix("data:"))
-                line.startsWith(":") -> {} // 注释行
-            }
-            return null
-        }
-
-        private fun parse(eventName: String, dataLine: String): SseResult {
-            val r = SseResult()
-            r.event = eventName.trim()
-            if (dataLine.isEmpty()) return r
-            val raw = try { JSONObject(dataLine) } catch (_: Exception) { return r }
-            when (r.event) {
-                "output" -> {
-                    r.response = raw.optString("response", "")
-                    // 必须是「真字符串」才取：optString 会把 JSON null 变成字面量 "null"
-                    // 发给客户端（实测踩过，每帧都挂着 "reasoning_content":"null"）。
-                    // reference solosse.go:82 用的是 raw["reasoning_content"].(string) 类型断言，
-                    // 非字符串一律落空 → 这里等价地判 isString。
-                    r.reasoning = (raw.opt("reasoning_content") as? String).orEmpty()
-                    if (raw.has("tool_calls") && !raw.isNull("tool_calls")) r.toolCallsRaw = raw.get("tool_calls")
-                }
-                "token_usage" -> r.usage = raw
-                "done" -> r.finishReason = raw.optString("finish_reason", "")
-                "error" -> {
-                    r.errorCode = raw.optLong("code", 0)
-                    r.errorMessage = raw.optString("message", "")
-                }
-            }
-            return r
-        }
-    }
 }

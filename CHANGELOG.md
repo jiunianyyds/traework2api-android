@@ -3,6 +3,26 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.49] - 2026-12-10
+`versionName` 0.4.48 → **0.4.49**、`versionCode` 52 → **53**。
+
+**国内服聊天上游迁移到 remote/v1 新协议**。旧 `llm_utils_chat` 于 2026-12-10 被服务端废弃
+（统一 4011 限流拒绝，与账号/设备/IP/并发无关；同账号对照实测：旧协议 0.3s 4011、
+新协议完整出字，官方客户端已走新协议）。迁移前备份标签 `pre-remote-v1-20261210`。
+
+1. **协议复用**（`TraeIntlUpstream.kt`）：区域差异收敛进 `Cfg`（host / region 头 /
+   agent_type / scope / app_version / 历史拍平开关），CN 复用国际服「建会话 → commit →
+   订阅 events」三段式；`TraeUpstream.chatStream` 的 CN 分支委托新协议，不再单 POST 旧端点。
+2. **多轮历史**：新协议不接收 messages（塞 `content` 实测 400/不生成），CN 把全量历史
+   拍平进 query 文本并带角色标记（实测能据历史正确回答）；单条 user 原样透传不加包装。
+3. **harness 工具过滤**：云端工作区内部工具（`EnvironmentSetup` / `finish`）不透传成
+   tool_calls（否则 OpenAI 客户端会执行不存在的工具）；`finish` 的 `params.summary`
+   在 thought 为空时兜底正文。
+4. **死代码删除**（`TraeUpstream.kt`）：旧协议的 `streamSse` / `SseState` / `stripSoloTools` /
+   `EP_CHAT` 删除。模型表 / 额度 / 签到不动——旧模型表端点带 SOLO 头实测仍活（200 全表）。
+5. **自检**：新增历史拍平、harness 过滤、区域会话隔离断言，全部通过；网关端到端实测
+   多轮历史正确接上（流式出字 + reasoning + usage + [DONE]）。
+
 ## [0.4.48] - 2026-11-27
 `versionName` 0.4.44 → **0.4.48**、`versionCode` 48 → **52**（按需求跳过 0.4.45–0.4.47）。
 
