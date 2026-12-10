@@ -3,6 +3,25 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.51] - 2026-12-10
+`versionName` 0.4.50 → **0.4.51**、`versionCode` 54 → **55**。
+
+聊天转发在 `done` 之后**提前收尾**，每请求省掉上游固定 5 秒空等。修复前备份标签 `pre-stream-tail-20261210`。
+
+1. **上游 `done` 之后不关流**（`TraeIntlUpstream.kt`）：直连上游实测三轮（10 字提示词）时间线一致 ——
+   云端沙箱冷启动 10～12s、模型推理仅 ~2s（上游 `timing_events` 自报
+   `platform_first_token_timing=1363ms`、`gateway_server_processing_time=1556ms`）、
+   `done` 之后**固定再空等 5.00s 才 EOF**，且 `done` 之后 0 个事件、`done` 本身不带 usage
+   （usage 在更早的 `token_usage` 事件里）。原实现读到 `done` 只发 `[DONE]`，`while` 继续读到 EOF
+   才返回，于是每条记录的 `ms` 都白含这 5 秒，**非流式客户端（`stream=false`）也要多等 5 秒**才拿到
+   聚合结果。现在 `done` 时若已拿到 usage 就立刻 `return`（响应体由 `use {}` 关闭，连接当场释放）；
+   usage 迟到（未观察到）则继续读到 EOF 兜底，不丢 token 数。
+2. **自检**（`TraeIntlUpstream.selfCheck`）：新增两条 —— ① 正常路径（`token_usage` 先到）必须立刻停、
+   `done` 之后的事件不能再下发；② usage 迟到时不能停，必须把 usage 收回来。
+
+> 沙箱冷启动那 10～12s 是 remote/v1「solo agent」协议固有的，绕不开：实测复用 `chat_session_id` 无效
+> （上游仍返回新 sid、仍起新沙箱）。要更快只能换非沙箱路径，未验证、未改。
+
 ## [0.4.50] - 2026-12-10
 `versionName` 0.4.49 → **0.4.50**、`versionCode` 53 → **54**。
 

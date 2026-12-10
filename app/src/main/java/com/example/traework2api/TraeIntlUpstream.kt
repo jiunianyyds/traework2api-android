@@ -454,7 +454,11 @@ object TraeIntlUpstream {
                                     chunk(JSONObject(), if (sawToolCall) "tool_calls" else "stop")
                                     out("data: [DONE]\n\n")
                                     sawDone = true
-                                    settle(lastUsage ?: r.usage, null)
+                                    // 上游 done 之后**不关流**：实测固定再空等 5s 才 EOF，而 done 之后
+                                    // 再无事件（实测 0 个）、done 本身也不带 usage（usage 在更早的
+                                    // token_usage 事件里）。所以拿到 usage 就立刻收尾，省掉这 5 秒；
+                                    // 万一 usage 迟到（未观察到）则继续读到 EOF 兜底，不丢 token 数。
+                                    if (lastUsage != null) { settle(lastUsage, null); return }
                                 }
                                 Kind.ERROR -> {
                                     out(TraeUpstream.errorFrame(r.errorText))
@@ -472,7 +476,9 @@ object TraeIntlUpstream {
                 // 其余行（id: / 注释 / 重试）忽略
             }
         }
-        if (!sawDone) { chunk(JSONObject(), "stop"); out("data: [DONE]\n\n"); settle(lastUsage, null) }
+        // 走到这里只有两种情况：上游没发 done（异常收尾），或 done 时 usage 还没到（兜底读完）。
+        if (!sawDone) { chunk(JSONObject(), "stop"); out("data: [DONE]\n\n") }
+        settle(lastUsage, null)
     }
 
     private enum class Kind { OUTPUT, USAGE, DONE, ERROR, IGNORE }
@@ -670,5 +676,25 @@ object TraeIntlUpstream {
         check(CN.embedHistory && !INTL.embedHistory) { "自检失败：历史拍平开关区域配错" }
         check(CN.host != INTL.host && CN.userRegion == "CN") { "自检失败：CN/INTL host 或 region 配错" }
         check(sessionKey(single, CN) != sessionKey(single, INTL)) { "自检失败：会话 key 必须按区域隔离" }
+
+        // ---- done 提前收尾（省掉上游 done 后固定 5s 的空等）----
+        // 正常路径：token_usage 先到 → done 时必须**立刻停**，done 之后的事件不能再下发。
+        val sse = "event: token_usage\ndata: {\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}\n\n" +
+            "event: plan_item\ndata: {\"thought\":\"在线\",\"reasoning_content\":\"\"}\n\n" +
+            "event: done\ndata: {\"status\":\"completed\"}\n\n" +
+            "event: plan_item\ndata: {\"thought\":\"不该出现\",\"reasoning_content\":\"\"}\n\n"
+        val got = StringBuilder()
+        var gotUsage: JSONObject? = null
+        streamEvents(okio.Buffer().writeUtf8(sse), { got.append(it) }, { u, _ -> gotUsage = u })
+        check(gotUsage?.optInt("total_tokens", 0) == 12) { "自检失败：done 收尾应带回 token_usage" }
+        check(got.contains("在线") && got.contains("[DONE]")) { "自检失败：done 之前的内容应已下发" }
+        check(!got.contains("不该出现")) { "自检失败：done 之后的事件不应再下发（提前收尾失效）" }
+
+        // 兜底路径：done 时 usage 还没到 → 不能停，继续读到 EOF 把 usage 收回来。
+        val late = "event: done\ndata: {\"status\":\"completed\"}\n\n" +
+            "event: token_usage\ndata: {\"total_tokens\":7}\n\n"
+        var lateUsage: JSONObject? = null
+        streamEvents(okio.Buffer().writeUtf8(late), { }, { u, _ -> lateUsage = u })
+        check(lateUsage?.optInt("total_tokens", 0) == 7) { "自检失败：usage 迟到时应继续读完并兜底上报" }
     }
 }
