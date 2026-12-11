@@ -3,6 +3,19 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.53] - 2026-12-11
+`versionName` 0.4.52 → **0.4.53**、`versionCode` 56 → **57**。
+
+更新弹窗改成**必须先处理**：背后界面虚化且不可操作，点窗外、按返回键都关不掉。
+
+1. **弹窗不可取消**（`MainActivity.showUpdateDialog`）：`setCancelable(false)` + `setCanceledOnTouchOutside(false)` —— 用户只能在窗里选一个动作（去 GitHub / 加群 / 暂不更新 / 不再提示）。
+2. **背景虚化 + 压暗**（新增 `applyModalBackdrop`）：API 31+ 用系统跨窗口模糊（`FLAG_BLUR_BEHIND` + `blurBehindRadius = 20dp`）；系统没开跨窗口模糊或低于 31 时只压暗（`dim 0.55`）。「不可操作」由模态窗口 + `setCancelable(false)` 保证，与模糊无关。
+3. **悬浮球一并收起**：它是独立 overlay 窗口，浮在弹窗**上面**、照样能点、也不会被虚化；弹窗期间 `FloatingTag.hide()`，关窗时原样 `show()`（位置读 prefs，不跑位）。
+4. **顺带修一个潜在问题**：`showUpdateDialog` 原来先设 `OnDismissListener { updateDialog = null }` 再调 `trackDialog`，后者会覆盖前者，导致 `updateDialog` 永远不复位；现在两件事合进同一个监听（`liveDialogs` 摘除 + `updateDialog` 复位 + 悬浮球恢复）。
+
+> 实测（模拟器 Android 12 / API 32）：启动自动检查触发弹窗，背景已虚化、悬浮球已收起；点窗外与按返回键弹窗均不消失；点「暂不更新」后弹窗关闭、悬浮球恢复。
+> 未覆盖：API < 31 或系统关闭跨窗口模糊的机型只有压暗、没有虚化（不可操作一致）。
+
 ## [0.4.52] - 2026-12-11
 `versionName` 0.4.51 → **0.4.52**、`versionCode` 55 → **56**。
 

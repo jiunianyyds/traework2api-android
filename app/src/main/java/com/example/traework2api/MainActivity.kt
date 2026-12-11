@@ -2844,12 +2844,41 @@ class MainActivity : Activity() {
         val dlg = AlertDialog.Builder(this).setView(panel).create()
         dialog = dlg
         updateDialog = dlg
-        dlg.setOnDismissListener { updateDialog = null }
-        trackDialog(dlg)
+        // 「必须先处理这个弹窗」：返回键与点窗外都关不掉，用户只能在窗里选一个动作
+        // （去 GitHub / 加群 / 暂不更新 / 不再提示）。模态窗口本身已经挡住背后的触摸。
+        dlg.setCancelable(false)
+        dlg.setCanceledOnTouchOutside(false)
+        // 悬浮球是独立的 overlay 窗口：它浮在弹窗**上面**、照样能点、也不会被虚化，
+        // 弹窗期间先收起来，关窗时原样挂回去（位置读 prefs，不会跑）。
+        val tagWasShowing = FloatingTag.isShowing()
+        if (tagWasShowing) runCatching { FloatingTag.hide() }
+        // 不用 trackDialog：它会覆盖掉这里的 OnDismissListener，两件事得在同一个监听里做。
+        liveDialogs += dlg
+        dlg.setOnDismissListener {
+            liveDialogs.remove(dlg)
+            updateDialog = null
+            if (tagWasShowing) runCatching { FloatingTag.show(this) }
+        }
         // 窗口底换成当前风格的 surface + 统一圆角，与 confirmDialog 一致。
         dlg.setOnShowListener { dlg.window?.setBackgroundDrawable(shape("surface", Tokens.RADIUS_CARD)) }
         Motion.applyDialogMotion(dlg)
         dlg.show()
+        applyModalBackdrop(dlg)
+    }
+
+    /**
+     * 把弹窗背后的界面**虚化并压暗**，配合 `setCancelable(false)` 构成"必须先处理这个弹窗"。
+     *
+     * API 31+ 走系统跨窗口模糊（`FLAG_BLUR_BEHIND` + `blurBehindRadius`）；系统没开跨窗口模糊
+     * 或版本低于 31 时只压暗 —— 「不可操作」由模态窗口 + `setCancelable(false)` 保证，与模糊无关。
+     */
+    private fun applyModalBackdrop(dlg: AlertDialog) {
+        val w = dlg.window ?: return
+        w.setDimAmount(0.55f)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (!windowManager.isCrossWindowBlurEnabled) return
+        w.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+        w.attributes = w.attributes.apply { blurBehindRadius = dp(20) }
     }
 
     /** 打开外部链接；没有浏览器时给出可手动复制的兜底，不静默失败。 */
