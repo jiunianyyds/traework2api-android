@@ -64,6 +64,8 @@
 - **国内服恢复旧直连**（0.4.52）：4011 的真因是聊天请求漏发 `X-Device-Id`（上游只要求该头存在、纯数字、
   `< 2^52`），旧端点并未废弃；已恢复 `llm_utils_chat` 快路径（1～1.5s、prompt ~35 token），每个账号用
   自己派生的设备号，失败且尚未吐正文时自动回落 remote/v1
+- **设备身份（指纹）**：每个账号按 uid 派生自己的一套标识（15 位纯数字 `X-Device-Id` 等），聊天与签到共用，
+  不落盘、重启不变、多账号不互撞；界面上**不展示、也不提供手动随机/切换**（保持现状）
 - **界面显示口径统一**（0.4.50）：签到状态解析校验业务码（登录失效不再被读成「未开放签到」）、
   账号页「今天已签 / 待签」只认今天那一轮且未开放账号不算待签、Token 剩余天数两页同一算法
 - **聊天少等 5 秒**（0.4.51）：上游 `done` 之后不关流（实测固定空等 5s 才 EOF），现在拿到 usage
@@ -95,7 +97,7 @@
 
 ```powershell
 # Windows + Android Studio（或仅命令行 SDK）
-.\build-apk.ps1          # 产物在 out\TraeWork2API-<版本>-debug.apk
+.\build-apk.ps1          # 产物在 out\TraeWork2API-<版本>-debug.apk（APK 只放 out\，其它路径不留）
 # 或
 .\gradlew.bat assembleDebug --offline
 ```
