@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.52-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.53-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -85,7 +85,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （点开直接是当前最新公开发布，最新公开为 **v0.4.52**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （点开直接是当前最新公开发布，最新公开为 **v0.4.53**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；
 4. 把 `http://127.0.0.1:8787/v1`（同机客户端）或概览页显示的局域网地址
