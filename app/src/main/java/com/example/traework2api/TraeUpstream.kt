@@ -7,14 +7,19 @@ import okhttp3.Request.Builder
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
  * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
  * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
- * 聊天转发统一委托 [TraeIntlUpstream]（remote/v1 三段式，CN/SG 共用，见该文件）。
- * 旧 CN `llm_utils_chat` 单 POST 协议已于 2026-12-10 被服务端废弃（统一 4011），相关解析代码已删。
+ * 聊天转发：CN 走旧直连 `llm_utils_chat`（单 POST，实测 1.0~1.5s、prompt ~35 token），
+ * 它失败且**还没吐正文**时回落 [TraeIntlUpstream]（remote/v1 三段式，13~20s、prompt ~2.1 万）；
+ * SG 只有 remote/v1。
+ * ⚠️ 旧直连必须带 `X-Device-Id`（见 [solo]）：缺它上游一律 4011，2026-12-10 曾因此被
+ * 误判成"端点被服务端废弃"而整体迁到新协议。
  * 注意：traeToken 绝不落日志/源码/Git。
  */
 object TraeUpstream {
@@ -34,6 +39,8 @@ object TraeUpstream {
     private val UG_HOST: String get() = region.ugHost
 
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
+    /** 旧直连聊天端点（CN 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
+    const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
     const val EP_ENT_USAGE = "/trae/api/v2/pay/ide_user_ent_usage"
@@ -198,7 +205,15 @@ object TraeUpstream {
             .header("X-Ide-Token", token)
         // reference headers.go:26-28 对 SOLO 请求必带 X-Uid（空则不带）。
         // 缺这个头时上游会接受连接却不返回任何数据（聊天请求挂死）。
-        if (uid.isNotBlank()) b.header("X-Uid", uid)
+        if (uid.isNotBlank()) {
+            b.header("X-Uid", uid)
+            // ⚠️ **缺 `X-Device-Id` 上游一律 4011**（2026-12-11 实测：老代码的聊天头就是漏了它，
+            // 整条 CN 直连通道因此被当成"被限流"，被迫退到 remote/v1）。
+            // 形状只有一条硬规则：**纯数字且数值 < 2^52**（2^52 起 4011，32 位 hex 也 4011；
+            // 与"是否注册过"无关 —— 官方客户端那个 16 位号能通只是因为它 < 2^52）。
+            // [deviceIdFor] 恒 15 位（最大 ~1e15）永远安全，且每个账号各自一个、不互撞。
+            b.header("X-Device-Id", deviceIdFor(uid))
+        }
         return b
             .header("X-App-Id", APP_ID)
             .header("X-App-Version", "default")
@@ -687,6 +702,21 @@ object TraeUpstream {
                 marketUserIdFor(other) != mkt) { "自检失败：换 uid 后三个标识都必须变" }
         }
 
+        // **4011 回归钉**（2026-12-11 实测）：旧直连的聊天头必须带 `X-Device-Id`，且纯数字、
+        // 数值 < 2^52 —— 缺头、或 ≥ 2^52 / 32 位 hex，上游一律回 4011「rate limit」。
+        // 当初就是漏了这个头，整条 CN 直连通道被误判成"端点被服务端废弃"。派生号恒 15 位，永远安全。
+        run {
+            val uid = "1234567890123456"
+            val probe = Request.Builder().url("https://example.invalid/")
+                .solo("t", stream = true, uid = uid, region = TraeRegion.CN).build()
+            check(probe.header("X-Device-Id") == deviceIdFor(uid)) {
+                "自检失败：聊天头缺 X-Device-Id（上游会恒回 4011）"
+            }
+            check(deviceIdFor(uid).toLong() < 4503599627370496L) {
+                "自检失败：device_id 必须 < 2^52，否则上游 4011"
+            }
+        }
+
         /** 造一条上游条目：[src]=config_source、[invisible]/[custom] 是上游自己的标记。 */
         fun entry(id: String, name: String = "", src: Int = 1, invisible: Boolean = false,
                   custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true): JSONObject {
@@ -802,7 +832,7 @@ object TraeUpstream {
     /**
      * 转发到 Trae 并流式转换。每产生一块要写给客户端的内容就调用 [out]（已是完整 `data: ...\n\n`）。
      * 流转结束后（成功/出错）调用 [onResult]：参数为 最终 usage（可能 null）与 错误类型（null=成功）。
-     * 上游 HTTP 出错时也通过 [out] 输出 error 事件 + [DONE]。
+     * CN 旧直连在**吐正文之前**失败时不写任何字节（改为回落 remote/v1）；只有已经吐过正文才如实补错误帧。
      *
      * @param region **必须是本次请求所用 token 所属的区域**（`cred.region`），由调用方显式传入。
      *   以前这里是入口快照 `TraeRegion.current`，但那个全局量会被并发路径改写
@@ -818,11 +848,232 @@ object TraeUpstream {
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
-        // 区域分派：两区域都走 session 式三段式（remote/v1，见 TraeIntlUpstream）。
-        // CN 旧 llm_utils_chat 于 2026-12-10 被服务端废弃（统一 4011，与账号/设备/IP 无关，
-        // 同账号新协议实测完整成功），故 CN 也迁入新协议，仅 Cfg 常量不同。
-        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult,
-            if (region == TraeRegion.CN) TraeIntlUpstream.CN else TraeIntlUpstream.INTL)
+        if (region != TraeRegion.CN) {
+            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL)
+            return
+        }
+        // CN：先旧直连（单 POST，实测 1.0~1.5s、prompt ~35 token），它失败且**还没吐正文**时
+        // 回落 remote/v1（13~20s、prompt ~2.1 万）。两条通道都留着 —— 旧直连哪天再被上游改规则，
+        // 客户端不会跟着挂；反过来新协议出问题也还有快的那条。
+        var emitted = false
+        var usage: JSONObject? = null
+        var err: String? = null
+        var settled = false
+        val guarded: (String) -> Unit = { s ->
+            if (s.contains("\"choices\"")) emitted = true
+            out(s)
+        }
+        try {
+            soloChat(prepared, traeToken, uid, region, guarded) { u, e ->
+                settled = true; usage = u; err = e
+            }
+        } catch (e: Exception) {
+            settled = true
+            err = "solo:exception:${e.javaClass.simpleName}"
+        }
+        if (settled && err == null) { onResult(usage, null); return }
+        if (emitted) {
+            // 已经吐过正文：换通道会把两段不连贯的内容拼进同一个流，如实报错。
+            // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+            if (err != "interrupted") out(errorFrame("solo 通道中断: $err", "solo_error"))
+            onResult(null, err)
+            return
+        }
+        android.util.Log.w(TAG, "旧直连失败($err)，回落 remote/v1")
+        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN)
+    }
+
+    /**
+     * 旧直连（CN `llm_utils_chat`）：单 POST + SSE。
+     *
+     * ⚠️ **失败时一个字节都不写给客户端**（HTTP 错误与流内 `event:error` 都只回调 [onResult]）：
+     * 写出去就收不回来了，而 [chatStream] 还要回落 remote/v1 —— 网关正缓冲着等首个 `choices`
+     * 帧，混进一条失败通道的帧会污染最终响应。
+     */
+    private fun soloChat(
+        prepared: JSONObject,
+        traeToken: String,
+        uid: String,
+        region: TraeRegion,
+        out: (String) -> Unit,
+        onResult: (JSONObject?, String?) -> Unit,
+    ) {
+        // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
+        // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
+        val body = JSONObject(prepared.toString())
+        if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
+        val req = Request.Builder()
+            .url(region.agentHost + EP_CHAT)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .solo(traeToken, stream = true, uid = uid, region = region)
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val t = (resp.body?.string() ?: "").take(200)
+                android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
+                onResult(null, "solo:http:${resp.code}")
+                return
+            }
+            val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+            streamSse(br, out, onResult)
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
+    // ------------------------------------------------------------------
+
+    private fun streamSse(br: BufferedReader, out: (String) -> Unit, onResult: (JSONObject?, String?) -> Unit) {
+        val id = "chatcmpl-${System.currentTimeMillis()}"
+        var pendingUsage: JSONObject? = null
+        var lastUsage: JSONObject? = null
+        var sawDone = false
+        var settled = false
+        var wrote = false
+        /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
+        var sawToolCall = false
+        val ev = SseState()
+
+        fun settle(usage: JSONObject?, err: String?) {
+            if (!settled) { settled = true; onResult(usage, err) }
+        }
+
+        fun writeChunk(delta: JSONObject, finish: String?) {
+            val choice = JSONObject().put("index", 0)
+            if (finish != null) choice.put("finish_reason", finish)
+            val chunk = JSONObject()
+                .put("id", id)
+                .put("object", "chat.completion.chunk")
+                .put("created", System.currentTimeMillis() / 1000)
+                .put("model", "")
+                .put("choices", JSONArray().put(choice))
+            choice.put("delta", delta)
+            if (pendingUsage != null) { chunk.put("usage", pendingUsage); pendingUsage = null }
+            wrote = true
+            out("data: ${chunk.toString()}\n\n")
+        }
+        fun writeDONE() = out("data: [DONE]\n\n")
+
+        while (true) {
+            val line = br.readLine() ?: break
+            val v = ev.scan(line) ?: continue
+            when (v.event) {
+                "output" -> {
+                    val delta = JSONObject()
+                    if (v.response.isNotEmpty()) delta.put("content", v.response)
+                    if (v.reasoning.isNotEmpty()) delta.put("reasoning_content", v.reasoning)
+                    if (v.toolCallsRaw != null) {
+                        val tc = stripSoloTools(v.toolCallsRaw!!)
+                        if (tc != null) { delta.put("tool_calls", tc); sawToolCall = true }
+                    }
+                    if (delta.length() > 0) writeChunk(delta, null)
+                }
+                "token_usage" -> { pendingUsage = v.usage; lastUsage = v.usage }
+                "done" -> {
+                    // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
+                    // 这里是 "tool_calls" —— 客户端（Claude Code/Cursor）靠它决定「该执行工具了」，
+                    // 收到 "stop" 会直接结束对话、工具永不执行。有 tool_calls 就归一为 "tool_calls"。
+                    val fin = if (sawToolCall) "tool_calls" else v.finishReason
+                    writeChunk(JSONObject(), fin); writeDONE(); sawDone = true; settle(lastUsage, null)
+                }
+                // ⚠️ 不写错误帧（4011/额度/参数错都只回调）：写出去就没法回落 remote/v1 了。
+                // **必须立刻收工**：上游在 error 之后还会补一个 `event:done`（实测），照读会把
+                // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃回落，
+                // 又把失败通道的帧混进最终响应（表现为 HTTP 200 + 空内容）。
+                "error" -> { sawDone = true; settle(null, "solo:${v.errorCode}"); return }
+            }
+        }
+        // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则调用方还要换通道重试）。
+        if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
+    }
+
+    private fun stripSoloTools(raw: Any): JSONArray? {
+        val arr = when (raw) {
+            is JSONArray -> raw
+            is JSONObject -> JSONArray().put(raw)
+            else -> return null
+        }
+        val out = JSONArray()
+        for (i in 0 until arr.length()) {
+            val call = arr.optJSONObject(i) ?: continue
+            if (!call.isNull("function_call")) {
+                call.put("function", call.get("function_call"))
+                call.remove("function_call")
+            }
+            val fn = call.optJSONObject("function")
+            if (fn != null) { fn.remove("namespace"); fn.remove("partial_arguments") }
+            // 上游按 OpenAI 那样**分片**下发 tool_calls：首帧带 id/type/name，
+            // 后续帧只带 index + arguments 片段（实测）。后续帧里上游会给空的 id/type/name，
+            // 空字符串不是合法 OpenAI 分片内容（客户端可能当成"另一个工具"或覆盖首帧），去掉。
+            if (call.optString("id", "").isEmpty()) call.remove("id")
+            if (call.optString("type", "").isEmpty()) call.remove("type")
+            if (fn != null && fn.optString("name", "").isEmpty()) fn.remove("name")
+            out.put(call)
+        }
+        return out
+    }
+
+    // ------------------------------------------------------------------
+    // SSE 行状态机（复刻 solosse.go::sseState + scanLine + ParseSOLOLine）
+    // ------------------------------------------------------------------
+
+    private class SseResult {
+        var event = ""
+        var response = ""
+        var reasoning = ""
+        var toolCallsRaw: Any? = null
+        var usage: JSONObject? = null
+        var finishReason = ""
+        var errorCode = 0L
+        var errorMessage = ""
+    }
+
+    private class SseState {
+        var event = ""
+        var data = StringBuilder()
+
+        fun reset() { event = ""; data.setLength(0) }
+
+        /** 逐行喂入；仅当一行事件闭合（空行）时返回结果，否则 null。 */
+        fun scan(line: String): SseResult? {
+            when {
+                line.isEmpty() -> {
+                    if (event.isEmpty()) { reset(); return null }
+                    val r = parse(event, data.toString())
+                    reset()
+                    return r
+                }
+                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                line.startsWith("data:") -> data.append(line.removePrefix("data:"))
+                line.startsWith(":") -> {} // 注释行
+            }
+            return null
+        }
+
+        private fun parse(eventName: String, dataLine: String): SseResult {
+            val r = SseResult()
+            r.event = eventName.trim()
+            if (dataLine.isEmpty()) return r
+            val raw = try { JSONObject(dataLine) } catch (_: Exception) { return r }
+            when (r.event) {
+                "output" -> {
+                    r.response = raw.optString("response", "")
+                    // 必须是「真字符串」才取：optString 会把 JSON null 变成字面量 "null"
+                    // 发给客户端（实测踩过，每帧都挂着 "reasoning_content":"null"）。
+                    // reference solosse.go:82 用的是 raw["reasoning_content"].(string) 类型断言，
+                    // 非字符串一律落空 → 这里等价地判 isString。
+                    r.reasoning = (raw.opt("reasoning_content") as? String).orEmpty()
+                    if (raw.has("tool_calls") && !raw.isNull("tool_calls")) r.toolCallsRaw = raw.get("tool_calls")
+                }
+                "token_usage" -> r.usage = raw
+                "done" -> r.finishReason = raw.optString("finish_reason", "")
+                "error" -> {
+                    r.errorCode = raw.optLong("code", 0)
+                    r.errorMessage = raw.optString("message", "")
+                }
+            }
+            return r
+        }
     }
 
     /**

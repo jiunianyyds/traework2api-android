@@ -12,8 +12,9 @@ import java.util.concurrent.TimeUnit
 /**
  * session 式聊天上游（remote/v1 三段式）—— 国际服（SG）与国内服（CN）共用。
  *
- * CN 于 2026-12-10 迁入：旧 `llm_utils_chat` 被服务端废弃（统一 4011 限流拒绝，
- * 与账号/设备/IP 无关，同账号新协议实测完整成功），官方客户端已改走 remote/v1。
+ * CN 于 2026-12-10 迁入 —— 当时**误判**旧 `llm_utils_chat` 被服务端废弃（真因是聊天头漏了
+ * `X-Device-Id`，上游恒回 4011）。2026-12-11 起 CN 优先走旧直连（见 [TraeUpstream.chatStream]），
+ * 本通道降级为**兜底**：旧直连在吐正文之前失败时回落到这里。
  * 区域差异收敛在 [Cfg]（host / region 头 / agent_type / 历史拍平），其余流程共用。
  *
  * 协议来源：**浏览器 Network 实证抓包**（work.trae.ai 发消息时的真实请求），
