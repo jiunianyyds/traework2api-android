@@ -2002,8 +2002,13 @@ class MainActivity : Activity() {
             // 副标题只留「id · 上下文」，不再拼「思考/多模态」——那些塞进去会把一行挤爆
             // （ellipsize 截断成 …），能力详情放到点开后的展开卡里。
             val sub = "$id · ${if (ctx > 0) "${ctx / 1000}K" else "?"}"
+            // 标签：需会员（黄）+ 促销标签（蓝）。字段由 parseModels 落好，这里只负责画。
+            val tags = buildList {
+                if (m.optBoolean("member_only", false)) add("需会员" to "warning")
+                m.optString("promo", "").takeIf { it.isNotEmpty() }?.let { add(it to "primary") }
+            }
             val row = ListRow.model(this@MainActivity, name,
-                sub, rate = rate, onClick = { toggleModelDetail(container, m) }, onCopy = { copyModelId(id) })
+                sub, rate = rate, tags = tags, onClick = { toggleModelDetail(container, m) }, onCopy = { copyModelId(id) })
             // 行 tag 存模型 id，供 toggleModelDetail 定位（详情卡另存 tag_region）
             row.tag = id
             // 匹配词 = 名称 + id（搜索命中任一即显示）
@@ -2059,7 +2064,7 @@ class MainActivity : Activity() {
         Motion.reveal(detail, show = true, durationMs = 180L, offsetYPx = -dp(4).toFloat())
     }
 
-    /** 模型详情卡：倍率（含原价/折扣）、上下文、多模态、思考。字段缺失的行不显示。 */
+    /** 模型详情卡：倍率（含原价/折扣）、权限、优惠、上下文、多模态、思考。字段缺失的行不显示。 */
     private fun buildModelDetailCard(m: JSONObject): View {
         val ctx = this@MainActivity
         return glassCard(GlassCard.Tone.SOFT, topMargin = 0, padH = Tokens.CARD_PAD, padV = Tokens.CARD_PAD) {
@@ -2069,13 +2074,19 @@ class MainActivity : Activity() {
                 addView(labelValue("倍率", "${formatRate(rate)}×"))
                 val orig = if (m.has("original_rate")) m.optDouble("original_rate") else -1.0
                 val disc = if (m.has("discount")) m.optInt("discount") else -1
-                if (orig > 0 && disc > 0) {
-                    // discount 是百分比（50 = 50%），折数 = discount / 10（50 → 5 折）
-                    addView(captionText("原价 ${formatRate(orig)}× · 补贴 ${disc / 10} 折").let {
+                // discount 是百分比（50 = 50%），折数 = discount / 10（50 → 5 折）。
+                // 只在**真的在打折**时画：闲时折扣不在时段内时上游给 discount=100（10 折 = 没折），
+                // 照画会写出一句"补贴 10 折"的废话。折扣叫法跟着标签走（专属补贴/限时折扣），未知类型回落「补贴」。
+                if (orig > 0 && disc in 1..99) {
+                    val kind = m.optString("promo", "").ifEmpty { "补贴" }
+                    addView(captionText("原价 ${formatRate(orig)}× · $kind ${disc / 10} 折").let {
                         it.setPadding(0, dp(2), 0, 0); it
                     })
                 }
             }
+            // 权限 / 优惠（上游 access / activity_* 字段，只有需要时才显示）
+            if (m.optBoolean("member_only", false)) addView(labelValue("权限", "需会员"))
+            m.optString("promo", "").takeIf { it.isNotEmpty() }?.let { addView(labelValue("优惠", it)) }
             // 上下文
             val c = m.optInt("context_length", 0)
             if (c > 0) addView(labelValue("上下文", "${c / 1000}K"))

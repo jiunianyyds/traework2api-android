@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.traework2api"
         minSdk = 24
         targetSdk = 36
-        versionCode = 57
-        versionName = "0.4.53"
+        versionCode = 58
+        versionName = "0.4.54"
     }
 
     buildTypes {

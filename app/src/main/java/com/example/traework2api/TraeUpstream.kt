@@ -498,8 +498,15 @@ object TraeUpstream {
     /**
      * 拉上游真实模型表（`get_detail_param`，照抄 reference/traework2api 的 FetchModels）。
      *
-     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/context_length/object/owned_by/created）；
-     * 失败/解析出空表返回 null —— **调用方必须保留静态兜底**，空表覆盖会让所有客户端看不到模型。
+     * 上游按 `function` **分组**返回：App 聊天走 [FUNCTION]（`solo_work_remote`），官方客户端用的却是
+     * `solo_agent`。2026-12-16 实测：`deepseek-v4.1-flash-1214` / `doubao-seed-2.2-turbo` /
+     * `Doubao-Seed-Code` / `qwen3.8-flash` / `Kuka-T` 这 5 个内置模型只在 `solo_agent` 里，
+     * 只拉 `solo_work_remote` 会比官方少 5 个（当时 App 19 个、官方 24 个）。所以两组都拉、
+     * 按 id 去重（`solo_agent` 在前），聊天通道本身不变。
+     *
+     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/context_length/object/owned_by/created，
+     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo）；
+     * 两个分组都失败/解析出空表返回 null —— **调用方必须保留旧表**，空表覆盖会让所有客户端看不到模型。
      *
      * token 只进内存与请求头，绝不落日志。
      */
@@ -508,32 +515,49 @@ object TraeUpstream {
         // 表也走同一个 SOLO 端点，只有 CN 实测过。
         val reg = region
         if (!reg.canQueryQuota) return null
-        val body = JSONObject()
-            .put("function", FUNCTION)
-            .put("config_names", JSONObject.NULL)
-            .put("need_prompt", false)
-            .put("current_config_info", JSONObject.NULL)
-            .put("poly_prompt", true)
-            .put("mode_type", JSONObject.NULL)
-            .put("agent_type", JSONObject.NULL)
-        val req = Request.Builder()
-            .url(reg.agentHost + EP_MODELS)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .solo(tok, stream = false, uid = uid, region = reg)
-            .build()
-        return try {
-            client.newCall(req).execute().use { r ->
-                val text = r.body?.string().orEmpty()
-                if (!r.isSuccessful) {
-                    android.util.Log.w(TAG, "拉模型表失败: http ${r.code} ${text.take(200)}")
-                    return null
+        val groups = ArrayList<JSONArray>()
+        for (fn in listOf("solo_agent", FUNCTION)) {
+            val body = JSONObject()
+                .put("function", fn)
+                .put("config_names", JSONObject.NULL)
+                .put("need_prompt", false)
+                .put("current_config_info", JSONObject.NULL)
+                .put("poly_prompt", true)
+                .put("mode_type", JSONObject.NULL)
+                .put("agent_type", JSONObject.NULL)
+            val req = Request.Builder()
+                .url(reg.agentHost + EP_MODELS)
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .solo(tok, stream = false, uid = uid, region = reg)
+                .build()
+            try {
+                client.newCall(req).execute().use { r ->
+                    val text = r.body?.string().orEmpty()
+                    if (!r.isSuccessful) {
+                        android.util.Log.w(TAG, "拉模型表失败($fn): http ${r.code} ${text.take(200)}")
+                    } else {
+                        // 单个分组解析失败/为空不影响另一个分组：整表只要不是全空就照常更新。
+                        parseModels(JSONObject(text))?.let { groups.add(it) }
+                    }
                 }
-                parseModels(JSONObject(text))
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "拉模型表异常($fn): ${e.javaClass.simpleName}: ${e.message}")
             }
-        } catch (e: Exception) {
-            android.util.Log.w(TAG, "拉模型表异常: ${e.javaClass.simpleName}: ${e.message}")
-            null
         }
+        return mergeById(groups)
+    }
+
+    /** 多个分组的模型表按 id 去重合并（靠前的分组优先）；全空返回 null。 */
+    internal fun mergeById(lists: List<JSONArray>): JSONArray? {
+        val out = JSONArray()
+        val seen = HashSet<String>()
+        for (list in lists) {
+            for (i in 0 until list.length()) {
+                val m = list.optJSONObject(i) ?: continue
+                if (seen.add(m.optString("id"))) out.put(m)
+            }
+        }
+        return if (out.length() == 0) null else out
     }
 
     /**
@@ -552,6 +576,14 @@ object TraeUpstream {
      *
      * 多模态 / 思考：`display_contact_config.multimodal.enable` / `.reasoning.enable`
      * （比 `reasoning_effort_config.support_thinking` 更直接、覆盖更全）。
+     *
+     * 会员门槛：`display_contact_config.access.data.identity_list` 不含 `0`（Free）就是「需会员」
+     * （2026-12-16 实测 glm-5.4 = [5,1,2,3,100]、deepseek-v4.1-flash-1214 = [0,5,1,2,3,100]；
+     * 官方客户端就是按账号 identity 是否在表里画锁）。这里只判「免费用户能不能用」——
+     * App 不知道账号自己的 identity，**会员账号登录时这枚标签仍会显示**（说的是模型的门槛）。
+     *
+     * 促销标签：`activity_free.enable` → 限时免费；`activity_discount.subKey` 含 `subsidy` → 专属补贴、
+     * 含 `off_peak` → 限时折扣（对应官方客户端模型名右侧那几枚小标签）。
      *
      * **过滤**：上游表混着大量非聊天项（`custom_model_*` 占位、`summary` / `file_search_agent` /
      * `browser_use_subagent` 等内部 agent、以及各类子能力项）。它们当 config_name 发过去
@@ -588,16 +620,31 @@ object TraeUpstream {
                 ?.optBoolean("enable", false) ?: false
             val thinking = contact?.optJSONObject("reasoning")
                 ?.optBoolean("enable", false) ?: false
+            // 会员门槛：identity_list 里没有 0（Free）就是「需会员」
+            val identities = contact?.optJSONObject("access")?.optJSONObject("data")
+                ?.optJSONArray("identity_list")
+            val memberOnly = identities != null && identities.length() > 0 &&
+                (0 until identities.length()).none { identities.optInt(it, -1) == 0 }
+            // 促销标签：限时免费 > 专属补贴 > 限时折扣（互斥，取最先命中的那枚）
+            val subKey = contact?.optJSONObject("activity_discount")?.optString("subKey", "").orEmpty()
+            val promoTag = when {
+                contact?.optJSONObject("activity_free")?.optBoolean("enable", false) == true -> "限时免费"
+                subKey.contains("subsidy") -> "专属补贴"
+                subKey.contains("off_peak") -> "限时折扣"
+                else -> ""
+            }
 
             val obj = JSONObject()
                 .put("id", id).put("name", name.ifEmpty { id })
                 .put("config_name", id).put("context_length", ctx)
                 .put("multimodal", multimodal).put("thinking", thinking)
+                .put("member_only", memberOnly)
                 .put("object", "model").put("owned_by", "trae-solo")
                 .put("created", 1753600000)
             if (rate >= 0.0) obj.put("rate", rate)
             if (originalRate >= 0.0) obj.put("original_rate", originalRate)
             if (discount >= 0) obj.put("discount", discount)
+            if (promoTag.isNotEmpty()) obj.put("promo", promoTag)
             arr.put(obj)
         }
         return if (arr.length() == 0) null else arr
@@ -777,6 +824,46 @@ object TraeUpstream {
         check(!isChatModel(builtin("browser_use_subagent"))) { "自检失败：内部 subagent 应被过滤" }
         check(!isChatModel(builtin("explore_sub_agent_v2"))) { "自检失败：内部 agent 应被过滤" }
         check(!isChatModel(entry("glm-5", invisible = true))) { "自检失败：上游标不可见的项应被过滤" }
+
+        // 会员门槛 + 促销标签（字段形状取自 2026-12-16 官方客户端的模型表）
+        fun contact(c: JSONObject) = JSONObject().put("config_info_list", JSONArray()
+            .put(entry("glm-5.4", "GLM-5.4").put("display_contact_config", c.toString())))
+        val locked = parseModels(contact(JSONObject()
+            .put("access", JSONObject().put("data", JSONObject()
+                .put("identity_list", JSONArray(listOf(5, 1, 2, 3, 100)))))
+            .put("activity_discount", JSONObject().put("enable", true)
+                .put("subKey", "subsidy_member_discount")
+                .put("data", JSONObject().put("current", JSONObject()
+                    .put("before_consumption_rate", 0.4).put("discount", 50))))
+            .put("consumption_rate", JSONObject().put("data", JSONObject().put("rate", 0.2)))))!!
+            .getJSONObject(0)
+        check(locked.getBoolean("member_only")) { "自检失败：identity_list 不含 0（Free）应标为需会员" }
+        check(locked.getString("promo") == "专属补贴") { "自检失败：subsidy_* 应标为专属补贴" }
+        check(locked.getDouble("rate") == 0.2 && locked.getInt("discount") == 50) {
+            "自检失败：倍率/折扣应照旧解析"
+        }
+        val free = parseModels(contact(JSONObject()
+            .put("access", JSONObject().put("data", JSONObject()
+                .put("identity_list", JSONArray(listOf(0, 5)))))
+            .put("activity_free", JSONObject().put("enable", true))))!!.getJSONObject(0)
+        check(!free.getBoolean("member_only")) { "自检失败：identity_list 含 0（Free）不该标需会员" }
+        check(free.getString("promo") == "限时免费") { "自检失败：activity_free.enable 应标为限时免费" }
+        val offPeak = parseModels(contact(JSONObject()
+            .put("activity_discount", JSONObject().put("enable", true)
+                .put("subKey", "off_peak_discount"))))!!.getJSONObject(0)
+        check(offPeak.getString("promo") == "限时折扣") { "自检失败：off_peak_* 应标为限时折扣" }
+        check(!parseModels(contact(JSONObject()))!!.getJSONObject(0).has("promo")) {
+            "自检失败：上游没有促销字段时不该带 promo"
+        }
+
+        // 分组合并：按 id 去重、靠前的分组优先；全空返回 null（否则会把旧表覆盖成空）
+        val merged = mergeById(listOf(
+            JSONArray().put(JSONObject().put("id", "a")).put(JSONObject().put("id", "b")),
+            JSONArray().put(JSONObject().put("id", "b")).put(JSONObject().put("id", "c"))))!!
+        check(merged.length() == 3 && merged.getJSONObject(1).getString("id") == "b") {
+            "自检失败：分组合并应按 id 去重且保留先到的条目"
+        }
+        check(mergeById(emptyList()) == null) { "自检失败：全空合并应返回 null" }
 
         // 签到状态解析：用**上游真实返回**当 fixture（2026-09-25 真账号 dump 的原文）
         val real = parseCheckin(JSONObject(

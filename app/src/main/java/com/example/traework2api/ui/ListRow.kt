@@ -151,6 +151,9 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
          *
          * @param rate 积分消耗倍率。**null = 该区没有倍率数据**（例如国际服），
          *   此时不画 chip —— 显示 `0` 会被读成"免费"，显示 `—` 又占地方。
+         * @param tags 标题下的小标签（`标签 to 色调`）：`需会员`（warning）/ `限时免费`·`专属补贴`·
+         *   `限时折扣`（primary）。空 = 不画标签行。**单独一行而不是塞进标题**：标题要 ellipsize，
+         *   把标签挤进标题行会把 `-1214` 这种区分版本的后缀截掉。
          * @param highlight 是否高亮（当前被搜索命中/最便宜等由调用方决定），暂未使用。
          */
         fun model(
@@ -158,6 +161,7 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
             name: String,
             idAndContext: String,
             rate: Double? = null,
+            tags: List<Pair<String, String>> = emptyList(),
             /** 点整行（「复制」以外的区域）时回调，用来展开/收起参数详情。 */
             onClick: (() -> Unit)? = null,
             onCopy: () -> Unit,
@@ -184,6 +188,18 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
                         ellipsize = android.text.TextUtils.TruncateAt.END
                         setPadding(0, Tokens.dimen(context, 1), 0, 0)
                     })
+                    if (tags.isNotEmpty()) {
+                        addView(LinearLayout(context).apply {
+                            orientation = HORIZONTAL
+                            tags.forEachIndexed { i, (label, tone) ->
+                                addView(tagPill(context, label, tone), LinearLayout.LayoutParams(-2, -2).apply {
+                                    if (i > 0) marginStart = Tokens.dimen(context, 4)
+                                })
+                            }
+                        }, LinearLayout.LayoutParams(-2, -2).apply {
+                            topMargin = Tokens.dimen(context, 4)
+                        })
+                    }
                 }, glassWeight())
                 if (rate != null) addView(RateChip(context, rate))
                 addView(TextAction(context, "复制", onCopy))
@@ -263,6 +279,26 @@ class ListRow private constructor(context: Context) : LinearLayout(context) {
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     gravity = Gravity.CENTER
                 }, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            }
+
+        /** 模型行的小标签：`warning` = 需会员（黄），其余 = 促销标签（蓝）。与 [RateChip] 同一套圆角/内边距。 */
+        private fun tagPill(context: Context, label: String, tone: String): TextView =
+            TextView(context).apply {
+                text = label
+                textSize = Tokens.TEXT_XS
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                setTextColor(Tokens.color(if (tone == "warning") "warning" else "primary_on_soft"))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(Tokens.color(if (tone == "warning") "warning_container" else "primary_container"))
+                    cornerRadius = Tokens.dimen(context, 5f).toFloat()
+                }
+                setPadding(
+                    Tokens.dimen(context, 6), Tokens.dimen(context, 2),
+                    Tokens.dimen(context, 6), Tokens.dimen(context, 2)
+                )
             }
     }
 }
