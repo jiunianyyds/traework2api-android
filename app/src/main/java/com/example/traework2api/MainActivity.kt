@@ -2425,7 +2425,6 @@ class MainActivity : Activity() {
                 setHideFromRecents(next)
                 toast(if (next) "后台隐藏已开启：服务仍在后台运行" else "后台隐藏已关闭：最近任务中重新显示")
             })
-            addView(captionText("只是从最近任务列表移除，不会阻止系统在「设置 → 应用」里显示本 App，也不影响网关运行。可从桌面图标或通知栏回到本页关闭。"), top(8))
         })
 
         // 一键配置
