@@ -239,6 +239,8 @@ class MainActivity : Activity() {
         // 风格表自检：色表缺键 / 色值透明 / 对比度 < 4.5:1 都在启动时立刻炸，
         // 而不是让用户在界面上看到"看不见的字"。
         AppStyle.selfCheck()
+        // 开关自检：滑块/对勾/颜色的插值两端必须落在终值上，否则开关会画成"半开"。
+        Switch.selfCheck()
         removeLegacyPlaintextToken()
         // 请求体按字节读的自检：中文 body 曾因按字符读而挂死，这里早失败早暴露。
         LocalFakeServer.selfCheck()

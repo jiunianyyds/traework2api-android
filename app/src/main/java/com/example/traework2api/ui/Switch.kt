@@ -2,103 +2,176 @@ package com.example.traework2api.ui
 
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.view.Gravity
-import android.widget.TextView
+import android.graphics.Paint
+import android.graphics.RectF
+import android.view.View
 
 /**
- * 开关（对应设计稿 `.switch`）。
+ * 开关：Material 3 形态的短胶囊轨道 + 圆滑块，零外部依赖、纯自绘。
  *
- * 自绘而不是用 `android.widget.Switch`：系统 Switch 的轨道/滑块尺寸被主题写死，
- * 在全国产 ROM 上形状不一致，且无法贴合设计稿的 50×30 比例。自绘只多十几行。
- *
- * 动效（本轮）：按压统一 0.98；"开/关"文字**立即落终值**（文字做插值没有意义），
- * 底色与文字色走 ofArgb 140ms。**不新增滑块**：这个控件的语义一直是"一枚写着开/关的胶囊"，
- * 加滑块等于改形态。
+ * 不用官方 `MaterialSwitch`：它连带 AndroidX 整套传递依赖，Debug APK 从 1.7 MB 涨到 7.4 MB。
+ * 形态：46×26dp 轨道，关闭 16dp 滑块 / 开启 20dp 滑块，开启态为主色实底 + 白色圆钮（不带对勾）。
+ * 点击切换 180ms 滑动，按下时滑块横向轻微拉长；颜色走 App 语义色。
  */
-class Switch(context: Context, initialState: Boolean, private val onChange: (Boolean) -> Unit) : TextView(context) {
+class Switch(
+    context: Context,
+    initialState: Boolean,
+    private val onChange: (Boolean) -> Unit,
+) : View(context) {
 
     private var checked = initialState
+    private var progress = if (checked) 1f else 0f
+    private var press = 0f
+    private var animator: ValueAnimator? = null
+    private var pressAnimator: ValueAnimator? = null
 
-    /** 常驻底色 drawable：做颜色插值必须复用同一个实例（重建会打断动画起点）。 */
-    private val track = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = Tokens.dimen(context, Tokens.RADIUS_PILL).toFloat()
-    }
-
-    private var curBg = -1
-    private var curInk = -1
-    private val animators = mutableListOf<ValueAnimator>()
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val thumbPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val trackRect = RectF()
+    private val thumbRect = RectF()
 
     init {
-        textSize = Tokens.TEXT_XS
-        gravity = Gravity.CENTER
-        minWidth = Tokens.dimen(context, 50)
-        minHeight = Tokens.dimen(context, Tokens.MIN_TOUCH)
         isClickable = true
         isFocusable = true
-        includeFontPadding = false
-        background = track
+        updateContentDescription()
         Motion.installPressFeedback(this)
         setOnClickListener {
             checked = !checked
-            render()
+            updateContentDescription()
+            animateTo(checked)
             onChange(checked)
         }
-        render()
     }
 
-    fun setChecked(on: Boolean) {
-        if (checked == on) return
-        checked = on
-        render()
-    }
-
-    private fun render() {
-        // 文字用「开/关」而不是图标：更省地方，也不会在深色下糊成一团
-        text = if (checked) "开" else "关"
-        typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        setPadding(Tokens.dimen(context, 12), 0, Tokens.dimen(context, 12), 0)
+    private fun updateContentDescription() {
         contentDescription = if (checked) "已开启，点击关闭" else "已关闭，点击开启"
+    }
 
-        val toBg = Tokens.color(if (checked) "primary" else "surface_variant")
-        val toInk = Tokens.color(if (checked) "on_primary" else "on_surface_variant")
-        val fromBg = if (curBg == -1) toBg else curBg
-        val fromInk = if (curInk == -1) toInk else curInk
-
-        // 描边只属于"关"态，跟着状态立即切（它不是一个能插值的颜色过渡）
-        if (checked) track.setStroke(0, Color.TRANSPARENT)
-        else track.setStroke(Tokens.dimen(context, 1), Tokens.color("outline_variant"))
-
-        animators.forEach { it.cancel() }
-        animators.clear()
-
-        if (!Motion.animationsEnabled(context) || (fromBg == toBg && fromInk == toInk)) {
-            track.setColor(toBg)
-            setTextColor(toInk)
-        } else {
-            val a = ValueAnimator.ofArgb(fromBg, toBg)
-            a.duration = 140L
-            a.interpolator = Motion.ease()
-            a.addUpdateListener { track.setColor(it.animatedValue as Int) }
-            a.start()
-            val b = ValueAnimator.ofArgb(fromInk, toInk)
-            b.duration = 140L
-            b.interpolator = Motion.ease()
-            b.addUpdateListener { setTextColor(it.animatedValue as Int) }
-            b.start()
-            animators += a
-            animators += b
+    private fun animateTo(on: Boolean) {
+        animator?.cancel()
+        val target = if (on) 1f else 0f
+        if (!Motion.animationsEnabled(context)) {
+            progress = target
+            invalidate()
+            return
         }
-        curBg = toBg
-        curInk = toInk
+        animator = ValueAnimator.ofFloat(progress, target).apply {
+            duration = 180L
+            interpolator = Motion.ease()
+            addUpdateListener {
+                progress = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun setPressed(pressed: Boolean) {
+        super.setPressed(pressed)
+        pressAnimator?.cancel()
+        if (!Motion.animationsEnabled(context)) {
+            press = 0f
+            invalidate()
+            return
+        }
+        pressAnimator = ValueAnimator.ofFloat(press, if (pressed) 1f else 0f).apply {
+            duration = if (pressed) 70L else 120L
+            interpolator = Motion.ease()
+            addUpdateListener {
+                press = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // 触摸目标 48dp，轨道 46×26dp 居中画在里面。
+        setMeasuredDimension(
+            resolveSize(dp(48f).toInt(), widthMeasureSpec),
+            resolveSize(dp(48f).toInt(), heightMeasureSpec),
+        )
     }
 
     override fun onDetachedFromWindow() {
-        animators.forEach { it.cancel() }
-        animators.clear()
+        animator?.cancel()
+        animator = null
+        pressAnimator?.cancel()
+        pressAnimator = null
         super.onDetachedFromWindow()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val p = progress.coerceIn(0f, 1f)
+        val pressAmount = press.coerceIn(0f, 1f)
+        val trackW = dp(46f)
+        val trackH = dp(26f)
+        val left = (width - trackW) / 2f
+        val top = (height - trackH) / 2f
+        val right = left + trackW
+        val radius = trackH / 2f
+        trackRect.set(left, top, right, top + trackH)
+
+        // 关闭：透明底 + 灰色描边；开启：主色实底。
+        fillPaint.color = lerpColor(Color.TRANSPARENT, Tokens.color("primary"), p)
+        canvas.drawRoundRect(trackRect, radius, radius, fillPaint)
+
+        val outlineAlpha = ((1f - p) * 255f).toInt()
+        if (outlineAlpha > 0) {
+            strokePaint.strokeWidth = dp(1.5f)
+            strokePaint.color = withAlpha(Tokens.color("outline"), outlineAlpha)
+            canvas.drawRoundRect(trackRect, radius, radius, strokePaint)
+        }
+
+        // 滑块：关闭 16dp、开启 20dp，从左侧滑到右侧；按下时横向拉长 4dp。
+        val offR = dp(8f)
+        val onR = dp(10f)
+        val thumbR = thumbRadiusAt(p, offR, onR)
+        val halfW = thumbHalfWidthAt(thumbR, dp(2f) * pressAmount)
+        val startCx = left + dp(3f) + offR
+        val endCx = right - dp(3f) - onR
+        val cx = startCx + (endCx - startCx) * p
+        val cy = top + trackH / 2f
+        thumbPaint.color = lerpColor(Tokens.color("outline"), Tokens.color("on_primary"), p)
+        thumbRect.set(cx - halfW, cy - thumbR, cx + halfW, cy + thumbR)
+        canvas.drawRoundRect(thumbRect, thumbR, thumbR, thumbPaint)
+    }
+
+    private fun dp(value: Float): Float = Tokens.dimen(context, value).toFloat()
+
+    companion object {
+        /** 滑块半径：关闭态 [offR] → 开启态 [onR]（Material 3 规定开启时滑块更大）。 */
+        internal fun thumbRadiusAt(p: Float, offR: Float, onR: Float): Float = offR + (onR - offR) * p
+
+        /** 按下时的横向额外半径；松手回 0 恢复正圆。 */
+        internal fun thumbHalfWidthAt(thumbR: Float, stretch: Float): Float = thumbR + stretch
+
+        internal fun lerpColor(from: Int, to: Int, t: Float): Int = Color.argb(
+            (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * t).toInt(),
+            (Color.red(from) + (Color.red(to) - Color.red(from)) * t).toInt(),
+            (Color.green(from) + (Color.green(to) - Color.green(from)) * t).toInt(),
+            (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * t).toInt(),
+        )
+
+        private fun withAlpha(color: Int, alpha: Int): Int =
+            Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+        /** 启动自检：插值两端必须落在终值上，否则开关会画成"半开"或大小异常。 */
+        fun selfCheck() {
+            check(thumbRadiusAt(0f, 8f, 10f) == 8f && thumbRadiusAt(1f, 8f, 10f) == 10f) {
+                "滑块半径插值两端不等于终值"
+            }
+            check(thumbHalfWidthAt(10f, 0f) == 10f && thumbHalfWidthAt(10f, 2f) == 12f) {
+                "按下拉伸宽度计算不正确"
+            }
+            val a = Color.argb(0, 10, 20, 30)
+            val b = Color.argb(255, 200, 100, 50)
+            check(lerpColor(a, b, 0f) == a && lerpColor(a, b, 1f) == b) {
+                "颜色插值两端不等于终值"
+            }
+        }
     }
 }
