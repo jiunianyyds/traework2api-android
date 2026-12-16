@@ -39,6 +39,10 @@ class LocalFakeServer(private val apiKey: String) {
     @Volatile
     var usageRecorder: ((String, String, org.json.JSONObject?, Long, Boolean, String?) -> Unit)? = null
 
+    /** 上游排队回调：首次立刻 + 之后每 15 秒一次最新名次（后台线程）。参数 = model, 前面还排着多少个请求。 */
+    @Volatile
+    var onQueue: ((String, Int) -> Unit)? = null
+
     /**
      * 故障转移：上一个账号**在还没吐出任何正文之前**就失败时，问一次"换哪个账号"。
      *
@@ -759,7 +763,8 @@ class LocalFakeServer(private val apiKey: String) {
                         pending.clear()
                     }
                 }
-            }, onResult = { u, e -> usage = u; err = e })
+            }, onQueue = { ahead -> onQueue?.invoke(model, ahead) },
+                onResult = { u, e -> usage = u; err = e })
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {

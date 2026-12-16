@@ -83,6 +83,11 @@ object Gateway {
                 usageMissing = ok && usage == null
             )
         }
+        // 上游排队提示：首次立刻 + 之后每 15 秒一次最新名次，发到屏幕底部悬浮弹窗（不写进回复正文）。
+        s.onQueue = { model, ahead ->
+            android.util.Log.i(TAG, "上游排队中（$model），前面还有 $ahead 个")
+            QueuePopup.show(app, "上游排队中，前面还有 $ahead 个")
+        }
         // 每次转发前取「当下有效」的凭证（必要时续期）。服务是长驻的、token 会过期，
         // 不能只在启动/登录/切账号时推一次快照（那样跑够 14 天后全是 401）。
         //
@@ -162,6 +167,7 @@ object Gateway {
     @Synchronized
     fun stop() {
         CreditMonitor.stop()
+        QueuePopup.hide()
         server?.stop()
         server = null
         // 清掉上次的失败原因：用户主动停掉服务后，界面不该再顶着一条过期的"启动失败"。
