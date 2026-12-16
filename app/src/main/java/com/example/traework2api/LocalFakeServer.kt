@@ -769,6 +769,7 @@ class LocalFakeServer(private val apiKey: String) {
                     }
                 }
             }, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
+                onQueueEnd = { onQueueEnd?.invoke(queueKey) },
                 onResult = { u, e -> usage = u; err = e })
             // 本次流已结束（或即将换号重试）：从排队弹窗的合并列表里移除这条请求
             onQueueEnd?.invoke(queueKey)

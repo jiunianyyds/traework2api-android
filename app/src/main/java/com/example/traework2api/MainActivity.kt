@@ -1043,7 +1043,7 @@ class MainActivity : Activity() {
             addView(glassCard(topMargin = 0) {
                 // 说明默认折叠成一行「如何登录？」，点开才展开 4 步；不展开时只留 3 个按钮
                 val steps = TextView(this@MainActivity).apply {
-                    text = "1. 按区域复制登录链接\n" +
+                    text = "1. 复制国服登录链接\n" +
                         "2. 在电脑或手机浏览器打开并登录\n" +
                         "3. 登录后地址栏停在 127.0.0.1:18080 打不开是正常的\n" +
                         "4. 复制地址栏那条完整链接，回到这里粘贴"
@@ -1138,10 +1138,7 @@ class MainActivity : Activity() {
                 addView(toggle, lp(-2, -2))
                 addView(steps)
                 addView(ghostBtn("复制国服登录链接", full = true) { copyLoginUrl(TraeRegion.CN) }, top(Tokens.SPACE_3))
-                addView(ghostBtn("复制国际服登录链接", full = true) {
-                    toast(TraeRegion.SG.unsupportedNote)
-                    copyLoginUrl(TraeRegion.SG)
-                }, top(Tokens.SPACE_2))
+                addView(ghostBtn("复制国际服登录链接", full = true, enabled = false) {}, top(Tokens.SPACE_2))
                 addView(glassButton("粘贴回调链接完成登录", style = BtnStyle.PRIMARY) { promptPasteCallback() },
                     top(Tokens.SPACE_3))
             })
@@ -1750,7 +1747,7 @@ class MainActivity : Activity() {
                     addView(captionText("每天 ${BatchCheckin.timeText(this@MainActivity)} · 覆盖全部国服账号")
                         .let { it.setPadding(0, dp(2), 0, 0); it })
                 }, weighted())
-                addView(Switch(this@MainActivity, schedOn) {
+                addView(redrawingSwitch(schedOn) {
                     if (BatchCheckin.isEnabled(this@MainActivity)) {
                         BatchCheckin.disable(this@MainActivity)
                         toast("定时签到已关闭")
@@ -1758,7 +1755,6 @@ class MainActivity : Activity() {
                         BatchCheckin.enable(this@MainActivity, BatchCheckin.timeText(this@MainActivity))
                         toast("定时签到已开启：每天 ${BatchCheckin.timeText(this@MainActivity)}")
                     }
-                    redraw()
                 }, lp(-2, -2))
             })
         }, top(Tokens.SPACE_3))
@@ -2591,7 +2587,7 @@ class MainActivity : Activity() {
         addView(sectionRow("添加账号", 0))
         addView(glassCard(topMargin = 0) {
             addView(captionText(
-                "1. 复制对应区域的登录链接\n" +
+                "1. 复制国服登录链接\n" +
                 "2. 在浏览器打开并完成登录\n" +
                 "3. 登录后页面打不开，这是正常的（地址栏停在下面这个地址）\n" +
                 "4. 复制整条链接，回到 App 粘贴"))
@@ -2600,10 +2596,7 @@ class MainActivity : Activity() {
                 background = shape("surface_container", Tokens.RADIUS_SMALL)
             }, top(Tokens.SPACE_1))
             addView(ghostBtn("复制国服登录链接", full = true) { copyLoginUrl(TraeRegion.CN) }, top(Tokens.SPACE_3))
-            addView(ghostBtn("复制国际服登录链接", full = true) {
-                toast(TraeRegion.SG.unsupportedNote)
-                copyLoginUrl(TraeRegion.SG)
-            }, top(Tokens.SPACE_2))
+            addView(ghostBtn("复制国际服登录链接", full = true, enabled = false) {}, top(Tokens.SPACE_2))
             addView(captionText("国际服链路尚未开发，登录后不会生效。", "warning"), top(Tokens.SPACE_2))
             addView(glassButton("粘贴回调链接完成登录", style = BtnStyle.PRIMARY) { promptPasteCallback() },
                 top(Tokens.SPACE_3))
@@ -2617,14 +2610,12 @@ class MainActivity : Activity() {
                 val next = !CreditMonitor.isAutoSwitchEnabled(this@MainActivity)
                 CreditMonitor.setAutoSwitchEnabled(this@MainActivity, next)
                 toast(if (next) "自动换号已开启" else "自动换号已关闭")
-                redraw()
             })
             val expiryOn = CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
             addView(toggleRow("临期优先", expiryFirstSubtitle(), expiryOn) {
                 val next = !CreditMonitor.isExpiryFirstEnabled(this@MainActivity)
                 CreditMonitor.setExpiryFirstEnabled(this@MainActivity, next)
                 toast(if (next) "临期优先已开启" else "临期优先已关闭")
-                redraw()
             }, top(Tokens.SPACE_2))
             if (expiryOn) {
                 addView(row(Tokens.SPACE_2) {
@@ -2727,7 +2718,6 @@ class MainActivity : Activity() {
                     BatchCheckin.enable(this@MainActivity, BatchCheckin.timeText(this@MainActivity))
                     toast("定时签到已开启：每天 ${BatchCheckin.timeText(this@MainActivity)}")
                 }
-                redraw()
             })
             if (schedOn) {
                 addView(topLineSection(4) {
@@ -2748,6 +2738,17 @@ class MainActivity : Activity() {
         addView(View(this@MainActivity), lp(-1, dp(84)))
     }
 
+    /** 开关动画结束后的整页重绘：立即 redraw() 会把开关连同动画阶段的视图一起换掉，动画就看不到了。 */
+    private fun redrawingSwitch(initial: Boolean, onChange: (Boolean) -> Unit): Switch {
+        val page = currentPage
+        val sub = subPage
+        return Switch(this, initial, onChange).apply {
+            onAnimationSettled = {
+                if (!isFinishing && !isDestroyed && currentPage == page && subPage == sub) redraw()
+            }
+        }
+    }
+
     /** 「标题 + 副标题 + 右侧开关」一行（账号设置页）。 */
     private fun toggleRow(title: String, sub: String, on: Boolean, onToggle: () -> Unit): LinearLayout =
         row {
@@ -2756,7 +2757,7 @@ class MainActivity : Activity() {
                 addView(text(title, Tokens.TEXT_MD, false))
                 addView(captionText(sub).let { it.setPadding(0, dp(2), 0, 0); it })
             }, weighted())
-            addView(Switch(this@MainActivity, on) { onToggle() }, lp(-2, -2))
+            addView(redrawingSwitch(on) { onToggle() }, lp(-2, -2))
         }
 
     private fun hideFromRecentsEnabled(): Boolean =
@@ -2790,7 +2791,7 @@ class MainActivity : Activity() {
      * 那条路依赖页面里的 JS 回调，第三方 SDK 一超时就等不到回调、且部分网络下必失败；
      * 而「浏览器 + 粘贴回调」是不依赖 WebView/页面 JS 的实测可用路径，所以现在只留它。
      */
-    private fun openLogin(region: TraeRegion = TraeRegion.current) {
+    private fun openLogin(region: TraeRegion = TraeRegion.CN) {
         // **无条件重绘**：原先写成 `if (currentPage != Page.ACCOUNT)`，于是用户已经停在账号页时
         // 点「立即登录」/「复制国服登录链接」什么都不会重建 —— 页面继续显示点之前那份
         // 「未登录 / 加载中…」的快照，刚做完的动作在界面上没有回音。
@@ -3047,7 +3048,8 @@ class MainActivity : Activity() {
      * 同时把 [TraeRegion.current] 切到该区域——粘贴回调时要按同一区域换 token。
      */
     private fun copyLoginUrl(region: TraeRegion) {
-        if (!region.canLogin) { toast("${region.id} 区域常量未配置完整"); return }
+        // 未开放登录的区域（国际服）即使被代码误调用也静默拒绝：不改区域、不复制、不提示。
+        if (!region.loginEnabled) return
         TraeRegion.set(this, region)
         val url = TraeAuthApi.buildLoginUrl()
         copyToClipboard("traeLoginUrl", url, "${regionLabel(region)}登录链接已复制，请用系统浏览器打开并登录", sensitive = true)
@@ -4350,8 +4352,13 @@ class MainActivity : Activity() {
         isAllCaps = false
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         isEnabled = enabled
-        alpha = if (enabled) 1f else 0.5f
-        background = when (style) {
+        alpha = 1f
+        isClickable = enabled
+        isFocusable = enabled
+        background = if (!enabled) {
+            // 禁用态：实心浅灰底，而不是把正常按钮整体调透明（白底会看起来还能点）。
+            shape("surface_variant", Tokens.RADIUS_CONTROL)
+        } else when (style) {
             BtnStyle.PRIMARY -> shape("primary", Tokens.RADIUS_CONTROL)
             // 深色下玻璃底(#1D242D)与卡片(#141A22)只差 9/255 的亮度 —— 按钮看上去像一行纯文字，
             // 用户不知道能点。深色改用 surface_variant 垫底 + 半透明 outline 描边，边界才立得住。
@@ -4367,16 +4374,19 @@ class MainActivity : Activity() {
             }
             BtnStyle.DANGER -> shape("error_container", Tokens.RADIUS_CONTROL)
         }
-        setTextColor(color(when (style) {
+        setTextColor(if (!enabled) Tokens.alpha(color("on_surface_variant"), 0.55f) else color(when (style) {
             BtnStyle.PRIMARY -> "on_primary"
             BtnStyle.GHOST -> "on_surface"
             BtnStyle.DANGER -> "error"
         }))
-        setOnClickListener { if (isEnabled) click() }
-        // 按压反馈：统一走 Motion（按下 0.98 / 70ms，抬起 120ms），不再在这里单写一套
-        // 0.92 + 2dp 下沉 —— 那是全站最重的一处反馈，"点个复制像按了个实体键"。
-        // 触摸监听返回 false：UP 照常分发 click，不加延迟、不拦长按。
-        if (enabled) Motion.installPressFeedback(this)
+        // 禁用按钮不挂点击监听和按压反馈：点下去既不弹 toast，也不缩放、不产生涟漪。
+        if (enabled) {
+            setOnClickListener { if (isEnabled) click() }
+            // 按压反馈：统一走 Motion（按下 0.98 / 70ms，抬起 120ms），不再在这里单写一套
+            // 0.92 + 2dp 下沉 —— 那是全站最重的一处反馈，"点个复制像按了个实体键"。
+            // 触摸监听返回 false：UP 照常分发 click，不加延迟、不拦长按。
+            Motion.installPressFeedback(this)
+        }
         layoutParams = lp(if (full) -1 else -2, dp(44))
     }
 
@@ -4387,12 +4397,13 @@ class MainActivity : Activity() {
         label: String,
         full: Boolean = false,
         danger: Boolean = false,
+        enabled: Boolean = true,
         heightDp: Int = 44,
         textSize: Float = Tokens.TEXT_MD,
         click: () -> Unit,
     ): TextView =
         glassButton(label, if (danger) BtnStyle.DANGER else BtnStyle.GHOST, full = full,
-            heightDp = heightDp, textSize = textSize) { click() }
+            enabled = enabled, heightDp = heightDp, textSize = textSize) { click() }
 
     /** 呼吸状态点（tokens.css .pulse：绿色圆点 + 光晕；停止时灰色实心）。 */
     private fun pulseDot(running: Boolean): View = View(this).apply {

@@ -84,6 +84,9 @@ object QueuePopup {
                 main.removeCallbacks(tickTask)
                 tickScheduled = false
                 hideNow()
+            } else {
+                // 多个请求中有一个先离开队列时，弹窗里的「N 个请求」也要立刻跟着减。
+                view?.text = mergedText(entries.size, entries.values.min())
             }
         }
     }

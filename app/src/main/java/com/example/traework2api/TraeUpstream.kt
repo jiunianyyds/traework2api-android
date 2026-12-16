@@ -1080,6 +1080,30 @@ object TraeUpstream {
         val ghost = prepareBody(JSONObject().put("model", "bad\"name").put("messages", JSONArray()), quiet = true)
         check(ghost.getString("config_name") == DEFAULT_MODE) { "自检失败：非法 model 未回落到默认" }
         check(ghost.getString("model") == DEFAULT_MODE) { "自检失败：非法 model 未同步回落到默认" }
+
+        // 排队提示的生命周期：入队回调一次，开始出正文（离开队列）就应回调 onQueueEnd，
+        // 且整条流里只回调一次 —— 否则排队弹窗会在正文输出期间每 20 秒继续误弹。
+        val sse = "event: request_wait_in_queue\ndata: {\"position\":3}\n\n" +
+            "event: output\ndata: {\"response\":\"hi\"}\n\n" +
+            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
+        val queueAhead = ArrayList<Int>()
+        var queueEnds = 0
+        var chunksBeforeQueueEnd = -1
+        val chunks = ArrayList<String>()
+        streamSse(
+            java.io.BufferedReader(java.io.StringReader(sse)),
+            { chunks.add(it) },
+            { _, _ -> },
+            { a -> queueAhead.add(a) },
+            {
+                queueEnds++
+                if (chunksBeforeQueueEnd < 0) chunksBeforeQueueEnd = chunks.size
+            },
+        )
+        check(queueAhead == listOf(2)) { "自检失败：排队名次应按 position-1 回调" }
+        check(queueEnds == 1) { "自检失败：离开队列后 onQueueEnd 应且只应回调一次" }
+        check(chunksBeforeQueueEnd == 0) { "自检失败：出正文前就应结束排队态" }
+        check(chunks.any { it.contains("\"choices\"") }) { "自检失败：排队后的 output 应正常产出正文块" }
     }
 
     /**
@@ -1102,6 +1126,7 @@ object TraeUpstream {
         region: TraeRegion,
         out: (String) -> Unit,
         onQueue: (Int) -> Unit = {},
+        onQueueEnd: () -> Unit = {},
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         if (region != TraeRegion.CN) {
@@ -1115,18 +1140,24 @@ object TraeUpstream {
         var usage: JSONObject? = null
         var err: String? = null
         var settled = false
+        var queueEnded = false
+        val leaveQueue = {
+            if (!queueEnded) { queueEnded = true; onQueueEnd() }
+        }
         val guarded: (String) -> Unit = { s ->
             if (s.contains("\"choices\"")) emitted = true
             out(s)
         }
         try {
-            soloChat(prepared, traeToken, uid, region, guarded, onQueue) { u, e ->
+            soloChat(prepared, traeToken, uid, region, guarded, onQueue, leaveQueue) { u, e ->
                 settled = true; usage = u; err = e
             }
         } catch (e: Exception) {
             settled = true
             err = "solo:exception:${e.javaClass.simpleName}"
         }
+        // 旧直连已经结束（或失败即将回落）：排队态必须现在结束，不能跟着换通道继续挂着。
+        leaveQueue()
         if (settled && err == null) { onResult(usage, null); return }
         if (emitted) {
             // 已经吐过正文：换通道会把两段不连贯的内容拼进同一个流，如实报错。
@@ -1153,6 +1184,7 @@ object TraeUpstream {
         region: TraeRegion,
         out: (String) -> Unit,
         onQueue: (Int) -> Unit,
+        onQueueEnd: () -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
@@ -1171,11 +1203,12 @@ object TraeUpstream {
             if (!resp.isSuccessful) {
                 val t = (resp.body?.string() ?: "").take(200)
                 android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
+                onQueueEnd()
                 onResult(null, "solo:http:${resp.code}")
                 return
             }
             val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-            streamSse(br, out, onResult, onQueue)
+            streamSse(br, out, onResult, onQueue, onQueueEnd)
         }
     }
 
@@ -1183,12 +1216,17 @@ object TraeUpstream {
     // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
     // ------------------------------------------------------------------
 
-    private fun streamSse(
+    internal fun streamSse(
         br: BufferedReader,
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
         onQueue: (Int) -> Unit = {},
+        onQueueEnd: () -> Unit = {},
     ) {
+        var queueEnded = false
+        fun endQueue() {
+            if (!queueEnded) { queueEnded = true; onQueueEnd() }
+        }
         val id = "chatcmpl-${System.currentTimeMillis()}"
         var pendingUsage: JSONObject? = null
         var lastUsage: JSONObject? = null
@@ -1224,6 +1262,8 @@ object TraeUpstream {
             val v = ev.scan(line) ?: continue
             when (v.event) {
                 "output" -> {
+                    // 上游开始吐正文（含思考/工具帧）就说明已经离开排队阶段，立刻收起排队态。
+                    endQueue()
                     val delta = JSONObject()
                     if (v.response.isNotEmpty()) delta.put("content", v.response)
                     if (v.reasoning.isNotEmpty()) delta.put("reasoning_content", v.reasoning)
@@ -1244,6 +1284,7 @@ object TraeUpstream {
                     onQueue(ahead.toInt())
                 }
                 "done" -> {
+                    endQueue()
                     // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
                     // 这里是 "tool_calls" —— 客户端（Claude Code/Cursor）靠它决定「该执行工具了」，
                     // 收到 "stop" 会直接结束对话、工具永不执行。有 tool_calls 就归一为 "tool_calls"。
@@ -1254,10 +1295,11 @@ object TraeUpstream {
                 // **必须立刻收工**：上游在 error 之后还会补一个 `event:done`（实测），照读会把
                 // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃回落，
                 // 又把失败通道的帧混进最终响应（表现为 HTTP 200 + 空内容）。
-                "error" -> { sawDone = true; settle(null, "solo:${v.errorCode}"); return }
+                "error" -> { endQueue(); sawDone = true; settle(null, "solo:${v.errorCode}"); return }
             }
         }
         // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则调用方还要换通道重试）。
+        endQueue()
         if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
     }
 

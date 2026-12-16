@@ -9,7 +9,7 @@ package com.example.traework2api
  * 宁可明确说"没配"，也不要偷偷用一个错的值去连上游。
  *
  * ⚠️ **国际服（SG）已冻结为「未开发」**（2026-09-23 用户决定，见 [isSupported]）：
- * 登录链路是通的，但聊天不支持多轮上下文、外部工具调不了，且免费额度约 $1/月。
+ * 登录入口已关闭，聊天不支持多轮上下文、外部工具调不了，且免费额度约 $1/月。
  * **代码保留但不再投入**；UI 上明确标注并引导用户用国服。要恢复就把 [isSupported] 改回去。
  *
  * 来源：
@@ -79,6 +79,9 @@ enum class TraeRegion(
     /** 该区域是否已具备完整可用配置（缺 OAuth 就只能转发、不能登录）。 */
     val canLogin: Boolean get() = oauthHost.isNotBlank() && consoleHost.isNotBlank() && clientId.isNotBlank()
 
+    /** 该区域当前是否允许发起登录：已开发且配置完整。国际服常量保留，但登录功能关闭。 */
+    val loginEnabled: Boolean get() = isSupported && canLogin
+
     /** 额度/签到接口是否可用。 */
     val canQueryQuota: Boolean get() = ugHost.isNotBlank()
 
@@ -97,7 +100,7 @@ enum class TraeRegion(
 
     /** 未开发时给用户看的一句话（已开发则为空）。 */
     val unsupportedNote: String
-        get() = if (isSupported) "" else "未开发：登录可通，但聊天不支持多轮上下文与外部工具调用；" +
+        get() = if (isSupported) "" else "未开发：登录功能已关闭，聊天不支持多轮上下文与外部工具调用；" +
             "且免费额度极少（约 \$1/月）。建议使用国服。"
 
     companion object {
@@ -136,11 +139,10 @@ enum class TraeRegion(
         fun fromId(id: String?): TraeRegion =
             entries.firstOrNull { it.id == id?.trim()?.lowercase() } ?: CN
 
-        /** 取当前区域，并断言它支持登录；不支持则给出人话错误。 */
+        /** 取当前区域，并断言它允许登录；未开放则给出人话错误。 */
         fun requireLogin(region: TraeRegion = current): TraeRegion {
-            require(region.canLogin) {
-                "区域 ${region.id} 的登录协议尚未接入（缺 OAuth host / ClientID），" +
-                    "目前仅支持 ${CN.id}"
+            require(region.loginEnabled) {
+                "区域 ${region.id} 的登录功能未开放，目前仅支持 ${CN.id}"
             }
             return region
         }
@@ -148,8 +150,7 @@ enum class TraeRegion(
         /**
          * 自检区域不变式：
          * 1) CN 必须完整可登录（已实测链路，不能被后续改动悄悄弄坏）；
-         * 2) SG 的常量必须齐全到"能发起登录"（否则 requireLogin 会报错，
-         *    用户点了国际服登录却什么都不发生）；
+         * 2) SG 的常量保留齐全但登录功能关闭（以后恢复开发时不用重配 host/ClientID）；
          * 3) 两区域的 host / ClientID 必须不同——包括 consoleHost 与 clientId：
          *    曾出过"复制登录链接"没带区域、永远生成国服链接的 bug，
          *    所以这里把"按区域切 current 能改变生成的链接"也钉住。
@@ -158,6 +159,10 @@ enum class TraeRegion(
             check(CN.canLogin && CN.canQueryQuota) { "自检失败：CN 区域应完整可用" }
             check(CN.isSupported) { "自检失败：国服必须受支持（它是主链路）" }
             check(!SG.isSupported) { "自检失败：国际服当前应标为未开发" }
+            check(CN.loginEnabled && !SG.loginEnabled) { "自检失败：应只允许国服登录" }
+            check(runCatching { requireLogin(SG) }.isFailure) {
+                "自检失败：国际服登录必须被拒绝"
+            }
             check(CN.unsupportedNote.isEmpty() && SG.unsupportedNote.isNotEmpty()) {
                 "自检失败：未开发说明应只在未开发区域出现"
             }

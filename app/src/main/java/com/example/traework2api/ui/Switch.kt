@@ -1,5 +1,7 @@
 package com.example.traework2api.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
@@ -26,6 +28,9 @@ class Switch(
     private var press = 0f
     private var animator: ValueAnimator? = null
     private var pressAnimator: ValueAnimator? = null
+
+    /** 一次切换滑动真正播放完毕时回调（系统关闭动画时立即回调；被再次点击取消则不回调）。 */
+    var onAnimationSettled: (() -> Unit)? = null
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -56,17 +61,27 @@ class Switch(
         if (!Motion.animationsEnabled(context)) {
             progress = target
             invalidate()
+            onAnimationSettled?.invoke()
             return
         }
-        animator = ValueAnimator.ofFloat(progress, target).apply {
+        val next = ValueAnimator.ofFloat(progress, target).apply {
             duration = 180L
             interpolator = Motion.ease()
             addUpdateListener {
                 progress = it.animatedValue as Float
                 invalidate()
             }
-            start()
         }
+        next.addListener(object : AnimatorListenerAdapter() {
+            private var canceled = false
+            override fun onAnimationCancel(animation: Animator) { canceled = true }
+            override fun onAnimationEnd(animation: Animator) {
+                if (animation === animator) animator = null
+                if (!canceled) onAnimationSettled?.invoke()
+            }
+        })
+        animator = next
+        next.start()
     }
 
     override fun setPressed(pressed: Boolean) {
