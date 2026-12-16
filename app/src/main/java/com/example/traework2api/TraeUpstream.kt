@@ -27,6 +27,9 @@ object TraeUpstream {
     /** 日志 tag（任务书要求用 `TraeUpstream:*`；**只打模型名，绝不打 token**）。 */
     private const val TAG = "TraeUpstream"
 
+    /** 上游排队提示的最小间隔：首次立刻写一行，之后每满 15 秒再写一行最新名次。 */
+    internal const val QUEUE_NOTICE_INTERVAL_MS = 15_000L
+
     // host 随区域变化，统一从 TraeRegion 取（见该文件；国内版为已实测值）。
     //
     // ⚠️ **不要在长流程里反复读这些 getter**：`TraeRegion.current` 会被 UI 线程改写
@@ -814,27 +817,35 @@ object TraeUpstream {
         }
 
         // 排队提示（2026-12-16 实测 Kuka-T 的原始流）：queue_begin → 带 position 的
-        // request_wait_in_queue → 只有 progress_notice 心跳 → 正文一个字节都不发。
-        // 必须解析出 position、只提示一次、并且不影响正常收尾。
+        // request_wait_in_queue 每 3 秒重发一次（名次会变）→ 只有 progress_notice 心跳 → 正文一个字节都不发。
+        // 提示只写进回复正文（不在 App 内弹窗）：首次立刻一条，之后每满 15 秒再写一条最新名次。
         run {
-            val raw = "event:queue_begin\ndata:{\"queue_id\":\"q\"}\n\n" +
-                "event:request_wait_in_queue\ndata:{\"position\":1974,\"message\":\"Too many current requests. Your queue position is 1974. Please wait for a while.\"}\n\n" +
+            val posEvents = (0..6).joinToString("") { i ->
+                "event:request_wait_in_queue\ndata:{\"position\":${1974 - i},\"message\":\"Too many current requests.\"}\n\n"
+            }
+            val raw = "event:queue_begin\ndata:{\"queue_id\":\"q\"}\n\n" + posEvents +
                 "event:progress_notice\ndata:\";Processing\"\n\n" +
-                "event:request_wait_in_queue\ndata:{\"position\":1973}\n\n" +
                 "event:output\ndata:{\"response\":\"好\"}\n\n" +
                 "event:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
             val chunks = ArrayList<String>()
-            var queueCalls = 0
-            var ahead = -1
             var err: String? = "未收尾"
-            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }, { ahead = it; queueCalls++ })
-            check(queueCalls == 1 && ahead == 1973) {
-                "自检失败：排队提示应只回调一次、参数为 position-1，得到 $queueCalls 次 / $ahead"
+            // 假时钟：每来一个排队事件过 5 秒（7 个事件 = 0~35s）→ 首次立刻 + 15s + 30s，共 3 条
+            var t = 0L
+            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }) { t += 5_000; t }
+            val notices = chunks.filter { it.contains("上游排队中，前面还有") }
+            check(notices.size == 3) {
+                "自检失败：排队提示应首次立刻、之后每 15 秒一条，得到 ${notices.size} 条：$notices"
             }
-            check(chunks.first().contains("上游排队中，前面还有 1973 个")) {
-                "自检失败：排队时客户端应立刻收到提示，得到 ${chunks.firstOrNull()}"
+            check(notices[0].contains("前面还有 1973 个") && notices[1].contains("前面还有 1970 个") &&
+                notices[2].contains("前面还有 1967 个")) {
+                "自检失败：每条排队提示应是最新名次（position-1），得到 $notices"
             }
             check(err == null && chunks.last() == "data: [DONE]\n\n") { "自检失败：排队提示不该影响正常收尾" }
+            // 没有排队事件的普通流一条提示都不该有
+            val plain = ArrayList<String>()
+            streamSse("event:output\ndata:{\"response\":\"好\"}\n\nevent:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
+                .reader().buffered(), { plain.add(it) }, { _, _ -> })
+            check(plain.none { it.contains("上游排队中") }) { "自检失败：普通流不该出现排队提示" }
         }
 
         // 设备身份派生必须与参考实现（trae-mate `device_map.rs` 的 Python 对标向量）**逐位一致**：
@@ -1085,7 +1096,6 @@ object TraeUpstream {
      *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
      *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
      *   （账号区域串号）。显式传参后这类竞态从根上不存在。
-     * @param onQueue 上游把请求排进队列时回调**一次**，参数 = 前面还排着多少个请求（0 = 下一个就是你）。
      */
     fun chatStream(
         prepared: JSONObject,
@@ -1094,7 +1104,6 @@ object TraeUpstream {
         region: TraeRegion,
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
-        onQueue: (Int) -> Unit = {},
     ) {
         if (region != TraeRegion.CN) {
             TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL)
@@ -1112,7 +1121,7 @@ object TraeUpstream {
             out(s)
         }
         try {
-            soloChat(prepared, traeToken, uid, region, guarded, onQueue) { u, e ->
+            soloChat(prepared, traeToken, uid, region, guarded) { u, e ->
                 settled = true; usage = u; err = e
             }
         } catch (e: Exception) {
@@ -1144,7 +1153,6 @@ object TraeUpstream {
         uid: String,
         region: TraeRegion,
         out: (String) -> Unit,
-        onQueue: (Int) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
@@ -1167,7 +1175,7 @@ object TraeUpstream {
                 return
             }
             val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-            streamSse(br, out, onResult, onQueue)
+            streamSse(br, out, onResult)
         }
     }
 
@@ -1175,7 +1183,12 @@ object TraeUpstream {
     // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
     // ------------------------------------------------------------------
 
-    private fun streamSse(br: BufferedReader, out: (String) -> Unit, onResult: (JSONObject?, String?) -> Unit, onQueue: (Int) -> Unit) {
+    private fun streamSse(
+        br: BufferedReader,
+        out: (String) -> Unit,
+        onResult: (JSONObject?, String?) -> Unit,
+        nowMs: () -> Long = System::currentTimeMillis,
+    ) {
         val id = "chatcmpl-${System.currentTimeMillis()}"
         var pendingUsage: JSONObject? = null
         var lastUsage: JSONObject? = null
@@ -1184,8 +1197,9 @@ object TraeUpstream {
         var wrote = false
         /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
         var sawToolCall = false
-        /** 排队提示每次请求只发一次（position 每隔几秒就重发，每次都写会把回复刷成几十行）。 */
+        /** 排队提示：首次立刻写一行，之后每满 [QUEUE_NOTICE_INTERVAL_MS] 再写一行最新名次（上游每 3 秒重发 position）。 */
         var queueNoticed = false
+        var lastQueueNoticeAt = 0L
         val ev = SseState()
 
         fun settle(usage: JSONObject?, err: String?) {
@@ -1223,14 +1237,18 @@ object TraeUpstream {
                     if (delta.length() > 0) writeChunk(delta, null)
                 }
                 "token_usage" -> { pendingUsage = v.usage; lastUsage = v.usage }
-                // 排队（2026-12-16 实测 Kuka-T）：上游先发 queue_begin，再发带 position 的
-                // request_wait_in_queue，之后只有 progress_notice 心跳、**正文一个字节都不发**。
+                // 排队（2026-12-16 实测 Kuka-T）：上游先发 queue_begin，再每 3 秒发一次带 position 的
+                // request_wait_in_queue（名次会变），之后只有 progress_notice 心跳、**正文一个字节都不发**。
                 // 不提示的话用户看到的就是"一直不返回"。position = 你的名次，前面还排着 position-1 个。
-                "request_wait_in_queue" -> if (v.queuePosition > 0L && !queueNoticed) {
-                    queueNoticed = true
+                // 提示写进回复正文（用户要求不在 App 内弹窗）：首次立刻，之后每 15 秒一条最新名次。
+                "request_wait_in_queue" -> if (v.queuePosition > 0L) {
                     val ahead = (v.queuePosition - 1).coerceAtLeast(0L)
-                    onQueue(ahead.toInt())
-                    writeChunk(JSONObject().put("content", "上游排队中，前面还有 $ahead 个\n"), null)
+                    val now = nowMs()
+                    if (!queueNoticed || now - lastQueueNoticeAt >= QUEUE_NOTICE_INTERVAL_MS) {
+                        queueNoticed = true
+                        lastQueueNoticeAt = now
+                        writeChunk(JSONObject().put("content", "上游排队中，前面还有 $ahead 个\n"), null)
+                    }
                 }
                 "done" -> {
                     // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
