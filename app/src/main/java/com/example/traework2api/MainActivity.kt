@@ -1162,7 +1162,7 @@ class MainActivity : Activity() {
 
     /** 模型排序模式（**UI 偏好**，存 prefs 的 `model_sort_mode`）。 */
     private enum class ModelSort(val label: String) {
-        OFFICIAL("官方顺序"), NAME("名称 A-Z"), RATE("积分消耗 少→多")
+        OFFICIAL("官方排序"), NAME("名称排序"), RATE("积分消耗")
     }
 
     private fun modelSortMode(): ModelSort {
@@ -2069,11 +2069,9 @@ class MainActivity : Activity() {
         for (m in sortModels(ModelsRepo.current(), modelSortMode())) {
             val id = m.optString("id", "").ifBlank { m.optString("config_name", "") }
             val name = m.optString("name", "").ifBlank { id }
-            val ctx = m.optInt("context_length", 0)
             val rate = if (m.has("rate")) m.optDouble("rate") else null
-            // 副标题只留「id · 上下文」，不再拼「思考/多模态」——那些塞进去会把一行挤爆
-            // （ellipsize 截断成 …），能力详情放到点开后的展开卡里。
-            val sub = "$id · ${if (ctx > 0) "${ctx / 1000}K" else "?"}"
+            // 副标题只留 id：上下文（最大值）挪到点开后的详情卡里，行里不再重复一个 K 数
+            val sub = id
             // 标签：需会员（黄）+ 促销标签（蓝）。字段由 parseModels 落好，这里只负责画。
             val tags = buildList {
                 if (m.optBoolean("member_only", false)) add("需会员" to "warning")
@@ -2159,9 +2157,9 @@ class MainActivity : Activity() {
             // 权限 / 优惠（上游 access / activity_* 字段，只有需要时才显示）
             if (m.optBoolean("member_only", false)) addView(labelValue("权限", "需会员"))
             m.optString("promo", "").takeIf { it.isNotEmpty() }?.let { addView(labelValue("优惠", it)) }
-            // 上下文
+            // 上下文：详情里给**最大值**（上游 context_window_tokens.max，没给 max 才用 dev）
             val c = m.optInt("context_length", 0)
-            if (c > 0) addView(labelValue("上下文", "${c / 1000}K"))
+            if (c > 0) addView(labelValue("最大上下文", "${c / 1000}K"))
             // 多模态 / 思考（能力，只有 true 才显示）
             if (m.optBoolean("multimodal", false)) addView(labelValue("多模态", "支持"))
             if (m.optBoolean("thinking", false)) addView(labelValue("思考", "支持"))

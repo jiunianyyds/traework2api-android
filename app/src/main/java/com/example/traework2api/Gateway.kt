@@ -83,6 +83,14 @@ object Gateway {
                 usageMissing = ok && usage == null
             )
         }
+        // 上游排队提示：请求被上游排进长队时（实测 Kuka-T 排在 1900+ 位、正文一个字节都不发）
+        // 弹一次，别让用户干等。客户端那边由 TraeUpstream 把同一句话写进回复开头。
+        s.onQueue = { model, ahead ->
+            android.util.Log.i(TAG, "上游排队中（$model），前面还有 $ahead 个")
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(app, "上游排队中，前面还有 $ahead 个", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
         // 每次转发前取「当下有效」的凭证（必要时续期）。服务是长驻的、token 会过期，
         // 不能只在启动/登录/切账号时推一次快照（那样跑够 14 天后全是 401）。
         //
