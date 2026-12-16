@@ -669,6 +669,45 @@ object TraeUpstream {
             check(!f.contains("event:")) { "自检失败：错误帧不该带 event: 前缀（客户端不认）" }
         }
 
+        // 缓存字段归一：上游用 cache_read_input_tokens，客户端读 prompt_tokens_details.cached_tokens。
+        // 漏了这一步，客户端「缓存命中」恒为 0%，看起来像网关没缓存（真机踩过）。
+        run {
+            val raw = JSONObject()
+                .put("prompt_tokens", 1000).put("completion_tokens", 10)
+                .put("total_tokens", 1010).put("cache_read_input_tokens", 800)
+            val n = normalizeUsage(raw)
+            check(n.getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 800) {
+                "自检失败：缓存命中数没有归一到 prompt_tokens_details.cached_tokens"
+            }
+            check(n.getInt("prompt_cache_hit_tokens") == 800) { "自检失败：缺 DeepSeek 形状的 prompt_cache_hit_tokens" }
+            check(n.getInt("prompt_tokens") == 1000 && n.getInt("total_tokens") == 1010) {
+                "自检失败：归一缓存字段时不该改动 prompt_tokens/total_tokens（计费口径）"
+            }
+            // 上游没报缓存：不许伪造 0，也不许多塞字段
+            val plain = JSONObject().put("prompt_tokens", 7).put("completion_tokens", 1).put("total_tokens", 8)
+            val pn = normalizeUsage(plain)
+            check(!pn.has("prompt_tokens_details") && !pn.has("prompt_cache_hit_tokens")) {
+                "自检失败：上游没报缓存时不该凭空造出缓存字段"
+            }
+        }
+
+        // session_id 必须按对话稳定：每轮随机 UUID 会让上游缓存（按会话计）恒不命中。
+        run {
+            fun bodyOf(sys: String, firstUser: String, tail: Int): JSONObject {
+                val msgs = JSONArray()
+                msgs.put(JSONObject().put("role", "system").put("content", sys))
+                msgs.put(JSONObject().put("role", "user").put("content", firstUser))
+                repeat(tail) { msgs.put(JSONObject().put("role", "user").put("content", "第 $it 轮")) }
+                return JSONObject().put("messages", msgs)
+            }
+            val a = stableSessionId(bodyOf("sys", "你好", 0))
+            val b = stableSessionId(bodyOf("sys", "你好", 3))
+            check(a == b) { "自检失败：同一段对话（只增后续轮次）必须得到同一个 session_id" }
+            check(a != stableSessionId(bodyOf("sys", "另一个问题", 0))) {
+                "自检失败：不同对话必须得到不同 session_id"
+            }
+        }
+
         // 设备身份派生必须与参考实现（trae-mate `device_map.rs` 的 Python 对标向量）**逐位一致**：
         // 派生错了设备身份就不独立，领取会被判"共用设备"→ 9074。改派生逻辑必先过这里。
         check(deviceIdFor("1234567890123456") == "413174708280782") { "自检失败：device_id 派生不符" }
@@ -901,7 +940,13 @@ object TraeUpstream {
         // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
         // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
         val body = JSONObject(prepared.toString())
-        if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
+        if (!body.has("session_id")) body.put("session_id", stableSessionId(body))
+        // 会话 id 变化时打一行（同一段对话不该反复变）：缓存命中异常时先看这里。
+        val sid = body.optString("session_id")
+        if (sid != lastLoggedSession) {
+            lastLoggedSession = sid
+            android.util.Log.i(TAG, "solo session_id=$sid client=${prepared.has("session_id")}")
+        }
         val req = Request.Builder()
             .url(region.agentHost + EP_CHAT)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
@@ -948,7 +993,11 @@ object TraeUpstream {
                 .put("model", "")
                 .put("choices", JSONArray().put(choice))
             choice.put("delta", delta)
-            if (pendingUsage != null) { chunk.put("usage", pendingUsage); pendingUsage = null }
+            // 缓存字段归一：客户端按 OpenAI 命名读 cached_tokens，上游用的是自家命名，
+            // 不转换的话客户端「缓存命中」恒为 0%（见 normalizeUsage）。
+            // 先取到局部变量再判空：pendingUsage 在闭包里被改，直接判空过不了 smart cast。
+            val pu = pendingUsage
+            if (pu != null) { chunk.put("usage", normalizeUsage(pu)); pendingUsage = null }
             wrote = true
             out("data: ${chunk.toString()}\n\n")
         }
@@ -1075,6 +1124,89 @@ object TraeUpstream {
             return r
         }
     }
+
+    /**
+     * 由对话内容派生**稳定**的 session_id。
+     *
+     * 原来每次请求都 `UUID.randomUUID()`，等于每轮都是"新会话"。Trae 的 prompt 缓存
+     * 按会话维度计（token_usage 里的 cache_read_input_tokens / cache_creation_input_tokens），
+     * 会话每轮都换，命中就恒为 0（实测 70K prompt、连续 9 轮全是 0）。
+     *
+     * 这里改用「system 提示 + 第一条 user 消息」的 SHA-256 做会话标识：
+     * 同一段对话每轮这两段都不变 → id 稳定，可命中缓存；不同对话天然分离，
+     * 不会把无关上下文串到一起（上游收到的消息本身仍是完整全量，不依赖服务端记忆）。
+     */
+    internal fun stableSessionId(body: JSONObject): String {
+        val messages = body.optJSONArray("messages")
+        val seed = StringBuilder()
+        if (messages != null) {
+            for (i in 0 until messages.length()) {
+                val m = messages.optJSONObject(i) ?: continue
+                val role = m.optString("role", "")
+                // 只取开头的 system 与第一条 user：它们在一段对话里永不变化，
+                // 又足以区分不同对话（同一 system + 同一句话的两次独立提问共享缓存是合理的）。
+                if (role == "user" || (role == "system" && seed.isEmpty())) {
+                    seed.append(role).append('\u0000').append(m.optString("content", ""))
+                    if (role == "user") break
+                }
+            }
+        }
+        if (seed.isEmpty()) return java.util.UUID.randomUUID().toString()
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(seed.toString().toByteArray(Charsets.UTF_8))
+        val hex = digest.joinToString("") { "%02x".format(it) }
+        // 拼成 UUID 形状，避免上游对格式做校验时被拒
+        return "%s-%s-%s-%s-%s".format(
+            hex.substring(0, 8), hex.substring(8, 12), hex.substring(12, 16),
+            hex.substring(16, 20), hex.substring(20, 32))
+    }
+
+    /**
+     * 把上游 token_usage 的缓存字段归一成 OpenAI 规范形状。
+     *
+     * 为什么要做：Trae 的 usage 用自家/Anthropic 命名（`cache_read_input_tokens`），
+     * 而客户端算「缓存命中」读的是 `usage.prompt_tokens_details.cached_tokens`
+     * （DeepSeek 系客户端还会读 `prompt_cache_hit_tokens`）。字段名对不上，
+     * 命中率就恒显示 0%，看起来像"网关根本没有缓存"。
+     *
+     * 纪律：**只搬运上游已有的数值**。上游没报缓存就原样返回，不伪造 0；
+     * `prompt_tokens` / `completion_tokens` / `total_tokens` 一律不动（计费口径不变）。
+     */
+    fun normalizeUsage(raw: JSONObject): JSONObject {
+        val cached = pickCached(raw) ?: return raw
+        val out = JSONObject(raw.toString())
+        val details = out.optJSONObject("prompt_tokens_details") ?: JSONObject()
+        details.put("cached_tokens", cached)
+        out.put("prompt_tokens_details", details)
+        // 两套字段名同时给：OpenAI 系读嵌套，DeepSeek 系读 prompt_cache_hit_tokens。
+        if (!out.has("prompt_cache_hit_tokens")) out.put("prompt_cache_hit_tokens", cached)
+        if (!out.has("cache_read_input_tokens")) out.put("cache_read_input_tokens", cached)
+        return out
+    }
+
+    /** 按「已知上游命名 → 标准命名」的顺序取缓存命中数；全都取不到返回 null。 */
+    private fun pickCached(u: JSONObject): Int? {
+        u.optJSONObject("prompt_tokens_details")?.let { d ->
+            if (d.has("cached_tokens")) return d.optInt("cached_tokens", 0)
+            if (d.has("cache_read_input_tokens")) return d.optInt("cache_read_input_tokens", 0)
+        }
+        u.optJSONObject("input_tokens_details")?.let { d ->
+            if (d.has("cached_tokens")) return d.optInt("cached_tokens", 0)
+        }
+        for (k in CACHED_KEYS) {
+            if (u.has(k) && !u.isNull(k)) return u.optInt(k, 0)
+        }
+        return null
+    }
+
+    /** 上一次打日志的 session_id：仅用于抑制重复日志，不参与任何业务判断。 */
+    @Volatile
+    private var lastLoggedSession = ""
+
+    private val CACHED_KEYS = arrayOf(
+        "cached_tokens", "cache_read_input_tokens", "cache_read_tokens",
+        "prompt_cache_hit_tokens", "input_cache_read_tokens",
+    )
 
     /**
      * OpenAI 规范的流内错误帧：`data: {"error":{…}}` + `[DONE]`。

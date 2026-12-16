@@ -3,6 +3,48 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.56] - 2026-12-16
+`versionName` 0.4.53 → **0.4.56**、`versionCode` 57 → **60**。
+
+三件事：本地 API Key 可以刷新了、客户端「缓存命中 0%」的字段原因查清并修掉、`session_id` 不再每轮随机。
+另外把「缓存到底有没有」这件事查到了底，结论写在下面第 5 条 —— **当前通道确实是 0，不是网关丢字段，也没有做任何估算**。
+
+1. **本地 API Key 一键刷新**（`Gateway.rotateApiKey` / `LocalFakeServer.updateApiKey` / `MainActivity`）：
+   原来 key 只在首次生成一次，界面上只有「显示 / 复制」，泄露后唯一补救是「清除应用数据」——会把账号、
+   模型缓存、调用记录一起清掉。现在 Key 卡新增「刷新」按钮：确认后生成新 key → `commit()` 同步落盘 →
+   热更新到正在运行的网关，**不重启服务**（重启会掐断在途请求，端口重绑还有 EADDRINUSE 风险）。
+   旧 key 对下一个请求立即失效，账号与用量记录不受影响。`LocalFakeServer.apiKey` 由构造时的 `val`
+   改为 `@Volatile var`（请求线程读、UI 线程写，必须 volatile）；`updateApiKey("")` 直接忽略，
+   避免空值把鉴权变成「全部拒绝」。
+2. **缓存字段归一**（`TraeUpstream.normalizeUsage`）：上游 `token_usage` 用自家/Anthropic 命名
+   （`cache_read_input_tokens`），客户端算命中率读的是 `usage.prompt_tokens_details.cached_tokens`
+   （DeepSeek 系读 `prompt_cache_hit_tokens`）。字段名对不上，命中率恒显示 0%。现在把
+   `cache_read_input_tokens` / `cached_tokens` / `cache_read_tokens` / `prompt_cache_hit_tokens` /
+   嵌套 `prompt_tokens_details` 统一搬到标准位置，**只搬运上游已有数值**：上游没报就原样放过，
+   不伪造 0；`prompt_tokens` / `completion_tokens` / `total_tokens` 一律不动（计费口径不变）。
+   流式在 `writeChunk` 挂 usage 时归一，非流式在 `aggregateChunks` 再归一次（幂等）。
+3. **`session_id` 按对话稳定**（`TraeUpstream.stableSessionId`）：原来每请求 `UUID.randomUUID()`，
+   等于每轮都是新会话。改成用「system 提示 + 第一条 user 消息」的 SHA-256 派生（拼成 UUID 形状），
+   同一段对话每轮相同、不同对话天然分离；上游本来就收完整 `messages`，不依赖服务端记忆。
+   客户端自带 `session_id` 时仍以客户端为准。会话 id 变化时打一行 `solo session_id=… client=…`。
+4. **每次请求打一行上游原始 usage**（`LocalFakeServer`，仅 token 数，不含对话内容与凭证）：
+   缓存类问题直接看这一行即可，不必再猜。
+5. **缓存现状（实测结论，写清楚以免重复排查）**：CN 直连通道 `/api/agent/v3/llm_utils_chat`
+   （`solo_work_remote`）返回的 `token_usage` 里 `cache_read_input_tokens` 与
+   `cache_creation_input_tokens` **恒为 0**；9 轮连续请求（prompt 6.86 万 → 7.07 万、会话 id 稳定）
+   全部为 0，且**创建量也是 0** —— 说明该通道上游根本不会建立缓存条目，不是「命中失败」。
+   参考实现（`shuishuipingan/trae2api-hub`）走的是 IDE 数据面 `/api/ide/v1/llm_raw_chat`，那条链路
+   才有真实缓存统计，但 raw_chat 没有结构化工具协议（tools 需文本化），换过去会让原生 `tool_calls`
+   退化。**因此本次保持现状**：不换通道、不做估算、不伪造命中率；第 2 条的归一留着，等上游哪天真的
+   上报缓存即可直接显示。
+6. **固定 debug 签名（可选）**：默认 debug 签名取构建机的 `~/.android/debug.keystore`，换机器或该文件
+   被重建后证书会变，新包一律 `INSTALL_FAILED_UPDATE_INCOMPATIBLE`。现在 `app/build.gradle.kts` 会读
+   项目根 `keystore/traework2api-debug.jks`（口令见文件内注释）；**文件不存在时自动退回默认 debug 签名**，
+   构建不会失败。`keystore/` 已加入 `.gitignore`（含私钥，不入库）。
+7. **自检**（`TraeUpstream.selfCheck` / `LocalFakeServer` 自检段）：新增缓存归一 3 条（归一正确、
+   不改计费字段、上游没报时不许造字段）、`session_id` 稳定性 2 条（同对话只增轮次必须同 id、
+   不同对话必须不同）、Key 轮换 2 条（轮换生效、空值不覆盖）。
+
 ## [0.4.53] - 2026-12-11
 `versionName` 0.4.52 → **0.4.53**、`versionCode` 56 → **57**。
 

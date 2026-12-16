@@ -120,7 +120,11 @@ class MainActivity : Activity() {
     private var subPage: String? = null
     /** 账号详情二级页当前展示的账号 uid（[SUB_ACCOUNT_DETAIL] 配套）。 */
     private var detailUid: String? = null
-    private val apiKey: String by lazy { Gateway.apiKey(this) }
+    /**
+     * 本地 API Key。**每次现取**，不做 lazy 缓存：用户点「刷新」后界面必须立刻显示新 key，
+     * 缓存旧值会出现"界面还是旧 key、客户端拿新 key 却 401"的错位。
+     */
+    private fun apiKey() = Gateway.apiKey(this)
     /** 账号页积分/额度缓存（null=未拉到），展示用，不存凭据。 */
     private var accountBalance: Long? = null   // 当前可用积分（= total_amount − consumed_amount）
     private var accountCheckin: TraeUpstream.CheckinStatus? = null   // 签到状态（含 enable）
@@ -767,7 +771,7 @@ class MainActivity : Activity() {
                 addView(text("本地 API Key", Tokens.TEXT_MD, true), weighted(start = 10))
             })
             // key 独占一行 + maxLines=2：360dp 下 44 字符的 key 与按钮挤同一行会被截断（真机实测）
-            addView(mono(if (apiKeyVisible) apiKey else MASKED_KEY, Tokens.TEXT_XS, colorName = "on_surface_variant")
+            addView(mono(if (apiKeyVisible) apiKey() else MASKED_KEY, Tokens.TEXT_XS, colorName = "on_surface_variant")
                 .apply { maxLines = 2; setPadding(0, dp(12), 0, 0) })
             addView(row(top = 4) {
                 addView(TextAction(this@MainActivity, if (apiKeyVisible) "隐藏" else "显示") {
@@ -775,9 +779,10 @@ class MainActivity : Activity() {
                     redraw()
                 }, lp(-2, -2))
                 addView(TextAction(this@MainActivity, "复制") { copyApiKey() }, lp(-2, -2, start = 8))
+                addView(TextAction(this@MainActivity, "刷新") { confirmRotateApiKey() }, lp(-2, -2, start = 8))
                 addView(View(this@MainActivity), weighted())
             })
-            addView(captionText("供任意 OpenAI 客户端连接鉴权使用。"), top(8))
+            addView(captionText("供任意 OpenAI 客户端连接鉴权使用。Key 泄露时点「刷新」换新，旧 Key 立即失效。"), top(8))
         })
 
         // ---- 使用引导 ----
@@ -3078,7 +3083,29 @@ class MainActivity : Activity() {
         dlg.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
     }
 
-    private fun copyApiKey() = copyToClipboard("apiKey", apiKey, "已复制 API Key", sensitive = true)
+    private fun copyApiKey() = copyToClipboard("apiKey", apiKey(), "已复制 API Key", sensitive = true)
+
+    /**
+     * 刷新本地 API Key：确认后生成新 key 并**立即生效**（不重启网关），旧 key 同时失效。
+     *
+     * 为什么需要：key 泄露（截图、贴进公开配置）以前只能「清除应用数据」补救，
+     * 那会连账号、模型缓存、调用记录一起清掉。现在只换这一把 key。
+     * 刷新后自动展开明文：下一步必然是复制到客户端，不该再让用户点一次「显示」。
+     */
+    private fun confirmRotateApiKey() {
+        confirmDialog(
+            title = "刷新 API Key",
+            message = "将生成一个新的本地 API Key，旧 Key 立即失效。\n" +
+                "正在使用旧 Key 的客户端会返回 401，需要改成新 Key。\n" +
+                "账号、模型缓存与调用记录不受影响。",
+            okText = "刷新",
+        ) {
+            Gateway.rotateApiKey(this@MainActivity)
+            apiKeyVisible = true
+            toast("已刷新 API Key，旧 Key 已失效")
+            redraw()
+        }
+    }
 
     /**
      * 本机在局域网里的 IPv4 地址（如 `http://192.168.1.5:8787/v1`）；拿不到返回 null。

@@ -41,16 +41,40 @@ object Gateway {
     /** 供 MainActivity 的主动续期复用同一把锁（别再加第二把：轮换只允许一个续期在跑）。 */
     fun <T> locked(block: () -> T): T = synchronized(tokenLock) { block() }
 
+    /** 生成本地 API Key（`sk-` + 32 位十六进制，长度固定，界面不会因轮换变形）。 */
+    private fun newApiKey(): String = "sk-" + UUID.randomUUID().toString().replace("-", "")
+
     /** 本地 API Key（与上游 access_token 是两套）。首次访问生成并持久化。 */
     fun apiKey(ctx: Context): String {
         val prefs = ctx.getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
         prefs.getString("local_api_key", null)?.takeIf { it.isNotBlank() }?.let { return it }
-        val key = "sk-" + UUID.randomUUID().toString().replace("-", "")
+        val key = newApiKey()
         // **首次生成必须用 commit()**，不能用 apply()：apply 是异步落盘，
         // 若进程在写盘前被杀（冷启动时很常见），下次会**重新生成一个 key** ——
         // 所有已经填好 key 的客户端全部 401，而现象是"昨天能用今天不能"，极难定位。
         // 一次同步 IO 换掉整类事故，值得。
         prefs.edit().putString("local_api_key", key).commit()
+        return key
+    }
+
+    /**
+     * 刷新本地 API Key：生成新 key → 同步落盘 → 立刻推给**正在运行**的网关。
+     *
+     * 为什么需要它：key 一旦泄露（截图、填进公开仓库的配置），以前唯一的补救是
+     * 「清除应用数据」，那会把账号、模型缓存、调用记录一起清掉。轮换只换这一把 key。
+     *
+     * 不重启服务：重启会掐断正在转发的请求，而且端口重绑有 EADDRINUSE 风险；
+     * [LocalFakeServer.updateApiKey] 是热更新，旧 key 对下一个请求即失效。
+     * 落盘同样用 commit()，理由见 [apiKey]（异步写盘期间被杀会退回旧 key，
+     * 用户以为"刷新没生效"，客户端却已经换成新 key）。
+     *
+     * @return 新 key（明文只返回给调用方展示，不写日志）
+     */
+    fun rotateApiKey(ctx: Context): String {
+        val key = newApiKey()
+        val prefs = ctx.getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
+        prefs.edit().putString("local_api_key", key).commit()
+        server?.updateApiKey(key)
         return key
     }
 

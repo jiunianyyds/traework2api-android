@@ -19,7 +19,21 @@ import kotlin.concurrent.thread
  *   - GET  /v1/models → 返回静态模型表
  *   - GET  /healthz   → ok
  */
-class LocalFakeServer(private val apiKey: String) {
+class LocalFakeServer(initialApiKey: String) {
+
+    /**
+     * 本地鉴权 key。**可变**：用户点「刷新 API Key」后立即换新，不重启服务
+     * （重启会掐断正在转发的请求）。鉴权在请求线程读、轮换在 UI 线程写，
+     * 所以必须 @Volatile —— 否则换完 key 后仍在跑的请求线程可能继续接受旧 key。
+     */
+    @Volatile
+    var apiKey: String = initialApiKey
+        private set
+
+    /** 轮换鉴权 key：调用后旧 key 立即失效，新 key 对下一次请求生效。空值忽略（fail-closed）。 */
+    fun updateApiKey(value: String) {
+        if (value.isNotBlank()) apiKey = value
+    }
 
     /**
      * 凭证提供者：**每次转发前**调用，而不是只在启动时快照一次。
@@ -140,6 +154,15 @@ class LocalFakeServer(private val apiKey: String) {
             check(readChunkedBody(java.io.ByteArrayInputStream("3\r\n你\r\n0\r\n\r\n".toByteArray(Charsets.UTF_8))) == "你") {
                 "自检失败：chunked 里的中文（多字节）被切坏了"
             }
+
+            // 刷新 API Key（MainActivity「刷新」）：轮换必须真的换掉鉴权值；
+            // 空值**不能**覆盖 —— 那会让 authorized() 变成"任何 key 都拒绝"，
+            // 用户看到的是刷新后全部 401，且找不到原因。
+            val rotating = LocalFakeServer("sk-old")
+            rotating.updateApiKey("sk-new")
+            check(rotating.apiKey == "sk-new") { "自检失败：刷新后 API Key 未更新" }
+            rotating.updateApiKey("")
+            check(rotating.apiKey == "sk-new") { "自检失败：空 API Key 不应覆盖现有值（fail-closed）" }
 
             // 非流式聚合：客户端发 stream:false 时要拿到一个完整 JSON。
             // 只看最后一帧拼内容会丢字（OpenAI 是逐帧分片的），所以必须逐帧拼接。
@@ -423,7 +446,9 @@ class LocalFakeServer(private val apiKey: String) {
                 .put("created", if (created > 0) created else System.currentTimeMillis() / 1000)
                 .put("model", model)
                 .put("choices", JSONArray().put(choice))
-                .apply { usage?.let { put("usage", it) } }
+                // 非流式：usage 是最后一帧整块带回来的，缓存字段同样要归一
+                // （流式路径已在 TraeUpstream.writeChunk 里做过一次，这里是幂等的）。
+                .apply { usage?.let { put("usage", TraeUpstream.normalizeUsage(it)) } }
         }
     }
 
@@ -747,6 +772,9 @@ class LocalFakeServer(private val apiKey: String) {
             if (next == null) {
                 // 收尾：把攒下的（正常情况下是错误事件）交给客户端
                 for (p in pending) writeChunk(p)
+                // 诊断用：上游是否真报缓存，看这一行就知道（有 cache 字段才会出现在原始 usage 里）。
+                // 只打 token 数，不含任何对话内容或凭证。
+                usage?.let { android.util.Log.i(TAG, "上游 usage 原始字段: $it") }
                 usageRecorder?.invoke(model, cur.uid, usage, System.currentTimeMillis() - t0, err == null, err)
                 // 换了号却没救活 → 还原成用户原来的账号，免得每次请求都换一次、来回跳
                 if (attempt > 0 && err != null) {
