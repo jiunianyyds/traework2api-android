@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
+import org.json.JSONArray
 import org.json.JSONObject
 import android.view.Gravity
 import android.view.View
@@ -255,6 +256,8 @@ class MainActivity : Activity() {
         TraeUpstream.selfCheck()
         // 模型表自检：空表绝不允许生效 —— 那会让所有客户端看不到任何模型（本任务最贵的失败面）。
         ModelsRepo.selfCheck()
+        // 模型排序自检：官方顺序原样、名称 A-Z、倍率从少到多（排错会让用户按错的顺序挑模型）。
+        modelSortSelfCheck()
         // 装入磁盘模型缓存（必须在 selfCheck 之后、任何 /v1/models 请求之前）：
         // 客户端在 App 刚重启、还没手动刷模型时也能拉到上次刷到的清单。
         ModelsRepo.init(this)
@@ -1157,6 +1160,56 @@ class MainActivity : Activity() {
             .edit().putString("account_sort_mode", m.name).apply()
     }
 
+    /** 模型排序模式（**UI 偏好**，存 prefs 的 `model_sort_mode`）。 */
+    private enum class ModelSort(val label: String) {
+        OFFICIAL("官方顺序"), NAME("名称 A-Z"), RATE("积分消耗 少→多")
+    }
+
+    private fun modelSortMode(): ModelSort {
+        val id = getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
+            .getString("model_sort_mode", null)
+        return ModelSort.entries.firstOrNull { it.name == id } ?: ModelSort.OFFICIAL
+    }
+
+    private fun saveModelSortMode(m: ModelSort) {
+        getSharedPreferences("traework2api_prefs", Context.MODE_PRIVATE)
+            .edit().putString("model_sort_mode", m.name).apply()
+    }
+
+    /**
+     * 模型表按模式排序。**不动** [ModelsRepo] 里的原表 —— 官方顺序随时能还原，聊天查归属 function 也不受影响。
+     *
+     * 名称：不分大小写按 A-Z（展示名相同再按 id）。积分消耗：按倍率从少到多，
+     * 上游没给倍率的排最后（它们不是"最便宜"，只是没有读数）。
+     */
+    private fun sortModels(models: JSONArray, mode: ModelSort): List<JSONObject> {
+        val list = (0 until models.length()).mapNotNull { models.optJSONObject(it) }
+        return when (mode) {
+            ModelSort.OFFICIAL -> list
+            ModelSort.NAME -> list.sortedWith(
+                compareBy<JSONObject, String>(String.CASE_INSENSITIVE_ORDER) { it.optString("name", "") }
+                    .thenBy { it.optString("id", "") }
+            )
+            ModelSort.RATE -> list.sortedWith(
+                compareBy<JSONObject> { if (it.has("rate")) it.optDouble("rate", 0.0) else Double.MAX_VALUE }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.optString("name", "") }
+            )
+        }
+    }
+
+    /** 排序自检：官方顺序原样、名称 A-Z 不分大小写、倍率从少到多且没倍率的排最后。 */
+    private fun modelSortSelfCheck() {
+        val arr = JSONArray()
+            .put(JSONObject().put("id", "b").put("name", "beta").put("rate", 0.5))
+            .put(JSONObject().put("id", "a").put("name", "Alpha").put("rate", 0.1))
+            .put(JSONObject().put("id", "c").put("name", "Gamma").put("rate", 0.05))
+            .put(JSONObject().put("id", "d").put("name", "delta"))
+        fun ids(mode: ModelSort) = sortModels(arr, mode).map { it.getString("id") }
+        check(ids(ModelSort.OFFICIAL) == listOf("b", "a", "c", "d")) { "自检失败：官方顺序应原样" }
+        check(ids(ModelSort.NAME) == listOf("a", "b", "d", "c")) { "自检失败：名称应不分大小写按 A-Z" }
+        check(ids(ModelSort.RATE) == listOf("c", "a", "b", "d")) { "自检失败：倍率应从少到多、没倍率的排最后" }
+    }
+
     /**
      * 可切换账号（排除当前账号）按模式排序，置顶恒在最前。
      *
@@ -1952,6 +2005,27 @@ class MainActivity : Activity() {
             rows = buildModelRows(listCard)
             applyFilter()
         }
+        // 排序：与账号页同一套（文字按钮 + 单选列表）。放在这里是因为点击后要重建行，
+        // 而 rebuildRows / listCard 在工具条之后才定义。
+        // 按钮要改自己的文字，但局部 val 在自己的初始化式里不可见 —— 用一个先声明的引用接住它。
+        var sortLabel: TextAction? = null
+        val sortBtn = TextAction(this@MainActivity, "排序：${modelSortMode().label}") {
+            val dlg = AlertDialog.Builder(this@MainActivity)
+                .setTitle("排序方式")
+                .setItems(ModelSort.entries.map { it.label }.toTypedArray()) { _, i ->
+                    val picked = ModelSort.entries[i]
+                    saveModelSortMode(picked)
+                    sortLabel?.text = "排序：${picked.label}"
+                    rebuildRows()
+                    Motion.fadeState(listCard, 0.72f, 140L)
+                }
+                .create()
+            trackDialog(dlg)
+            Motion.applyDialogMotion(dlg)
+            dlg.show()
+        }
+        sortLabel = sortBtn
+        toolbar.addView(sortBtn, 1, lp(-2, -2, start = Tokens.SPACE_2))
         /** 未加载时藏起搜索框/工具条/列表，只留说明卡；加载后反过来。 */
         fun applyLoadedState() {
             val loaded = ModelsRepo.isDynamic
@@ -1992,9 +2066,7 @@ class MainActivity : Activity() {
     /** 用当前内存模型表构建行式列表（一张卡装完，行间 1px 分隔线）；返回 (匹配词→View) 供过滤。 */
     private fun buildModelRows(container: LinearLayout): ArrayList<Pair<String, View>> {
         val rows = ArrayList<Pair<String, View>>()
-        val arr = ModelsRepo.current()
-        for (i in 0 until arr.length()) {
-            val m = arr.optJSONObject(i) ?: continue
+        for (m in sortModels(ModelsRepo.current(), modelSortMode())) {
             val id = m.optString("id", "").ifBlank { m.optString("config_name", "") }
             val name = m.optString("name", "").ifBlank { id }
             val ctx = m.optInt("context_length", 0)

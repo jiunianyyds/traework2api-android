@@ -82,8 +82,27 @@ class LocalFakeServer(private val apiKey: String) {
 
         private const val TAG = "LocalFakeServer"
 
-        /** `/v1/models` 输出的模型表。**未刷新时是空数组**（模型 Tab 还没加载），属设计意图。 */
-        fun staticModels(): JSONArray = ModelsRepo.current()
+        /**
+         * `/v1/models` 输出的模型表：在内存表基础上去掉 `context_length`。**未刷新时是空数组**，属设计意图。
+         *
+         * 为什么对外不声明上下文：agent 类客户端（如 DSH）会把模型列表里的上下文字段当成该模型的窗口
+         * 预填进去，而上游给的 `dev` 档是较低那档（多数 35 万，真实上限 106.4 万），预填后用户每次都得手改。
+         * 不声明就不会被预填 —— 客户端会显示「使用提供商默认值」并用它自己的默认值。
+         * App 自己的「模型」页读 [ModelsRepo.current] 显示上游真实窗口，不受影响。
+         */
+        fun staticModels(): JSONArray = withoutContext(ModelsRepo.current())
+
+        /** 逐条复制并去掉 `context_length`（不改原表 —— 聊天还要靠它查归属 function）。 */
+        internal fun withoutContext(src: JSONArray): JSONArray {
+            val out = JSONArray()
+            for (i in 0 until src.length()) {
+                val m = src.optJSONObject(i) ?: continue
+                val o = JSONObject()
+                for (k in m.keys()) if (k != "context_length") o.put(k, m.get(k))
+                out.put(o)
+            }
+            return out
+        }
 
         /**
          * 自检：中文 body 必须按**字节**长度读满。
@@ -96,6 +115,12 @@ class LocalFakeServer(private val apiKey: String) {
             check(bytes.size > json.length) { "自检前提失败：中文 body 的字节数应大于字符数" }
             val got = readBody(java.io.ByteArrayInputStream(bytes), bytes.size)
             check(got == json) { "自检失败：按字节读回的 body 与原文不一致" }
+
+            // 对外模型表不带上下文：客户端（DSH 等 agent）会把 context_length 预填成模型窗口，
+            // 上游 dev 档偏低，预填后用户每次都得手改。带回去就等于把这个坑请回来。
+            val pub = withoutContext(JSONArray().put(JSONObject().put("id", "x").put("context_length", 350000)))
+            check(pub.length() == 1 && !pub.getJSONObject(0).has("context_length") &&
+                pub.getJSONObject(0).getString("id") == "x") { "自检失败：/v1/models 不该带 context_length" }
 
             // 换号判定的边界：换错了会白耗另一个账号的额度、并把真错误藏起来。
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }

@@ -523,8 +523,9 @@ object TraeUpstream {
      *    （[isChatModel] 的判据排不掉），两组并集端出去就是上次那版"26 个"。
      * 远端名录拿不到时退回主 function 一家的详细表（19 个），不拿并集凑数。
      *
-     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/context_length/object/owned_by/created，
-     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo/function）；
+     * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/object/owned_by/created，
+     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo/function；
+     * `context_length` 只在上游给了真实窗口时才有，且**只供 App 界面显示**，网关输出时会去掉）；
      * 全部失败/解析出空表返回 null —— **调用方必须保留旧表**，空表覆盖会让所有客户端看不到模型。
      *
      * token 只进内存与请求头，绝不落日志。
@@ -634,10 +635,11 @@ object TraeUpstream {
         for ((id, name, ctx) in catalog) {
             val m = byId[id] ?: JSONObject()
                 .put("id", id).put("name", id).put("config_name", id)
-                .put("context_length", if (ctx > 0L) ctx else 131072L)
                 .put("multimodal", false).put("thinking", false).put("member_only", false)
                 .put("object", "model").put("owned_by", "trae-solo").put("created", 1753600000)
             if (name.isNotEmpty()) m.put("name", name)
+            // 详细表没给真实窗口就用品录的；两边都没有就不写（不编默认值）
+            if (!m.has("context_length") && ctx > 0L) m.put("context_length", ctx)
             m.put("function", if (id in mainIds) FUNCTION else AGENT_FUNCTION)
             out.put(m)
         }
@@ -658,9 +660,9 @@ object TraeUpstream {
      *
      * `name` 取 `display_config.display_name`（空则回落 id）。
      *
-     * 上下文：**优先 `context_window_tokens.dev`**（上游真实上下文窗口，如 Seed 的 1,000,000），
-     * 取不到才回落 `model_detail_list[0].max_input_tokens`（该字段对不少模型是缺省值 65536），
-     * 都拿不到回落 131072。
+     * 上下文：只认 `context_window_tokens.dev`（上游真实窗口）。拿不到就**不写** `context_length` ——
+     * `max_input_tokens` 对不少模型是占位值 65536，131072 更是我们自己编的默认值；用户明确不要默认值。
+     * 这份内部值只给 App 的「模型」页显示，网关 `/v1/models` 对外一律不带上下文（见 LocalFakeServer）。
      *
      * 倍率：埋在 `display_contact_config`（一个 JSON **字符串**）里，要解两层：
      * `consumption_rate.data.rate` 是当前倍率，`activity_discount.data.current` 里还有
@@ -692,13 +694,9 @@ object TraeUpstream {
             if (!isChatModel(cfg)) continue
             val dc = cfg.optJSONObject("display_config")
             val name = dc?.optString("display_name", "")?.trim().orEmpty()
-            // 上下文：context_window_tokens.dev 优先（真实值），max_input_tokens 兜底
-            var ctx = cfg.optJSONObject("context_window_tokens")?.optLong("dev", 0L) ?: 0L
-            if (ctx <= 0L) {
-                cfg.optJSONArray("model_detail_list")?.optJSONObject(0)
-                    ?.let { ctx = it.optLong("max_input_tokens", 0L) }
-            }
-            if (ctx <= 0L) ctx = 131072L
+            // 上下文：只认 context_window_tokens.dev（上游真实窗口）。max_input_tokens 对不少模型是
+            // 占位值 65536，131072 更是我们自己编的 —— 用户明确不要默认值，拿不到就不写这个字段。
+            val ctx = cfg.optJSONObject("context_window_tokens")?.optLong("dev", 0L) ?: 0L
             // 倍率 + 能力：display_contact_config 是 JSON 字符串，解两层
             val contact = runCatching {
                 JSONObject(cfg.optString("display_contact_config", ""))
@@ -729,11 +727,12 @@ object TraeUpstream {
 
             val obj = JSONObject()
                 .put("id", id).put("name", name.ifEmpty { id })
-                .put("config_name", id).put("context_length", ctx)
+                .put("config_name", id)
                 .put("multimodal", multimodal).put("thinking", thinking)
                 .put("member_only", memberOnly)
                 .put("object", "model").put("owned_by", "trae-solo")
                 .put("created", 1753600000)
+            if (ctx > 0L) obj.put("context_length", ctx)
             if (rate >= 0.0) obj.put("rate", rate)
             if (originalRate >= 0.0) obj.put("original_rate", originalRate)
             if (discount >= 0) obj.put("discount", discount)
@@ -859,7 +858,7 @@ object TraeUpstream {
 
         /** 造一条上游条目：[src]=config_source、[invisible]/[custom] 是上游自己的标记。 */
         fun entry(id: String, name: String = "", src: Int = 1, invisible: Boolean = false,
-                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true): JSONObject {
+                  custom: Boolean = false, ctx: Long = 0L, withDc: Boolean = true, dev: Long = 0L): JSONObject {
             val o = JSONObject().put("config_name", id)
                 .put("config_source", src).put("is_invisible_to_user", invisible)
             if (withDc) {
@@ -867,11 +866,12 @@ object TraeUpstream {
                     .put("display_name", name).put("is_custom_model", custom))
             }
             if (ctx > 0) o.put("model_detail_list", JSONArray().put(JSONObject().put("max_input_tokens", ctx)))
+            if (dev > 0) o.put("context_window_tokens", JSONObject().put("dev", dev))
             return o
         }
 
         val root = JSONObject().put("config_info_list", JSONArray()
-            .put(entry("DeepSeek-V4-Flash", "DeepSeek V4 Flash", ctx = 65536))   // 官方内置可见 → 留下
+            .put(entry("DeepSeek-V4-Flash", "DeepSeek V4 Flash", ctx = 65536, dev = 350000))   // 官方内置可见 → 留下
             .put(entry("  "))                                                    // 空 config_name → 跳过
             .put(entry("no-name-no-detail", withDc = false))                     // 无 display_config → 过滤
             .put(entry("custom_model_gpt-6", "x"))                               // 占位项 → 过滤
@@ -888,13 +888,19 @@ object TraeUpstream {
         val a = out.getJSONObject(0)
         check(a.getString("id") == "DeepSeek-V4-Flash") { "自检失败：留下的不是官方内置模型" }
         check(a.getString("name") == "DeepSeek V4 Flash") { "自检失败：name 应取 display_name" }
-        check(a.getLong("context_length") == 65536L) { "自检失败：context_length 应取 max_input_tokens" }
+        check(a.getLong("context_length") == 350000L) {
+            "自检失败：context_length 应取 context_window_tokens.dev（真实窗口）"
+        }
 
-        // 回落规则：name 缺省回落 id、context 缺省回落 131072
+        // 回落规则：name 缺省回落 id；上下文**不设默认值** —— 上游没给真实窗口就不写这个字段
         val fb = parseModels(JSONObject().put("config_info_list",
             JSONArray().put(entry("no-name-no-detail"))))!!
         check(fb.getJSONObject(0).getString("name") == "no-name-no-detail") { "自检失败：name 缺省应回落 id" }
-        check(fb.getJSONObject(0).getLong("context_length") == 131072L) { "自检失败：context 缺省应回落 131072" }
+        check(!fb.getJSONObject(0).has("context_length")) { "自检失败：上游没给窗口时不该写 context_length" }
+        // max_input_tokens 对不少模型是占位值 65536，不能当上下文用
+        val ph = parseModels(JSONObject().put("config_info_list",
+            JSONArray().put(entry("only-placeholder", ctx = 65536))))!!
+        check(!ph.getJSONObject(0).has("context_length")) { "自检失败：max_input_tokens 占位值不该当上下文" }
 
         // 空表 / 无表必须返回 null（否则会把静态表覆盖成空 = 所有客户端看不到模型）
         check(parseModels(JSONObject()) == null) { "自检失败：没有 config_info_list 时应返回 null" }
@@ -968,6 +974,10 @@ object TraeUpstream {
             }
             check(merged.getJSONObject(2).getLong("context_length") == 3000L) {
                 "自检失败：名录独有项应带名录的上下文窗口"
+            }
+            val noCtx = mergeCatalog(listOf(Triple("ghost", "名录独有", 0L)), null, null)!!
+            check(!noCtx.getJSONObject(0).has("context_length")) {
+                "自检失败：名录也没给窗口时不该编默认值"
             }
             check(functionOf(merged, "new") == AGENT_FUNCTION && functionOf(merged, "nope") == null) {
                 "自检失败：functionOf 应按 id 查、查不到返回 null"
