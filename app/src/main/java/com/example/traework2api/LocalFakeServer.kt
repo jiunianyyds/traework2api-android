@@ -228,6 +228,75 @@ class LocalFakeServer(private val apiKey: String) {
                 "自检失败：工具参数分片未拼全，得到 [${tfn.optString("arguments")}]"
             }
             check(tMsg.has("content")) { "自检失败：有工具调用时 content 仍需存在（可为空串）" }
+
+            // 客户端断开检测：客户端点“取消/停止”关连接必须触发上游取消；
+            // 正常收尾（finished=true）后再关连接不能误取消。放后台线程做，免得 StrictMode 记录主线程网络操作。
+            run {
+                var failure: Throwable? = null
+                val worker = thread(name = "selfcheck-disconnect") {
+                    try {
+                        fun case(finishFirst: Boolean) {
+                            val ss = ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))
+                            try {
+                                ss.soTimeout = 1000
+                                val client = java.net.Socket()
+                                client.connect(java.net.InetSocketAddress("127.0.0.1", ss.localPort), 1000)
+                                val serverSide = ss.accept()
+                                val cancel = CancelSignal()
+                                val finished = AtomicBoolean(false)
+                                watchClientDisconnect(serverSide, finished, cancel)
+                                if (finishFirst) finished.set(true)
+                                client.close()
+                                if (!finishFirst) {
+                                    val deadline = System.currentTimeMillis() + 1500
+                                    while (!cancel.isCancelled && System.currentTimeMillis() < deadline) Thread.sleep(20)
+                                    check(cancel.isCancelled) { "自检失败：客户端断开后未触发上游取消" }
+                                } else {
+                                    Thread.sleep(150)
+                                    check(!cancel.isCancelled) { "自检失败：正常结束后关闭连接不应误触发取消" }
+                                }
+                                runCatching { serverSide.close() }
+                            } finally {
+                                runCatching { ss.close() }
+                            }
+                        }
+                        case(false)
+                        case(true)
+                    } catch (t: Throwable) {
+                        failure = t
+                    }
+                }
+                worker.join(4000)
+                check(!worker.isAlive) { "自检失败：断开检测自检超时" }
+                failure?.let { throw it }
+            }
+        }
+
+        /**
+         * 盯住客户端连接：请求体读完后，客户端点“取消/停止”会关闭 TCP 连接，
+         * 这里读到 EOF/异常就触发 [cancel]（取消对应上游 OkHttp Call）。
+         * 正常完成时先置 [finished]，随后 socket 关闭导致的 EOF 不会误触发取消。
+         */
+        internal fun watchClientDisconnect(sock: java.net.Socket, finished: AtomicBoolean, cancel: CancelSignal) {
+            thread(name = "client-disconnect", isDaemon = true) {
+                try {
+                    val input = sock.getInputStream()
+                    val buf = ByteArray(1)
+                    while (!finished.get() && !cancel.isCancelled) {
+                        val n = try { input.read(buf) } catch (_: java.net.SocketTimeoutException) { continue }
+                        if (n < 0) break
+                    }
+                    if (!finished.get() && !cancel.isCancelled) {
+                        android.util.Log.i(TAG, "客户端已断开，取消上游请求")
+                        cancel.cancel()
+                    }
+                } catch (_: Exception) {
+                    if (!finished.get() && !cancel.isCancelled) {
+                        android.util.Log.i(TAG, "客户端连接异常断开，取消上游请求")
+                        cancel.cancel()
+                    }
+                }
+            }
         }
 
         /**
@@ -660,8 +729,19 @@ class LocalFakeServer(private val apiKey: String) {
                         // OkHttp 会抛 IOException。未兜的话异常穿到连接线程，而**流式响应头是在
                         // prepareBody 之后才写的** —— 客户端已发出请求却收到零字节，
                         // 表现成"连接被重置"，既没有状态行也无法诊断。
-                        try { streamingChat(out, body, fresh, sock)
-                        } catch (e: Exception) {                            android.util.Log.w(TAG, "转发失败: ${e.javaClass.simpleName}: ${e.message}")
+                        try {
+                            // 客户端点“取消/停止”后会关闭本地连接；不监听的话，服务端会一直阻塞在
+                            // 上游排队/流读取里，连接位和排队条目都不会释放（悬浮窗一直显示转发中）。
+                            val cancel = CancelSignal()
+                            val finished = AtomicBoolean(false)
+                            watchClientDisconnect(sock, finished, cancel)
+                            try {
+                                streamingChat(out, body, fresh, sock, cancel)
+                            } finally {
+                                finished.set(true)
+                            }
+                        } catch (e: Exception) {
+                            android.util.Log.w(TAG, "转发失败: ${e.javaClass.simpleName}: ${e.message}")
                             // 只在还没写过任何字节时补错误响应（流式头一旦发了就不能再补）
                             try { writeJson(out, 502, openAIError("upstream_error", "上游转发失败")) } catch (_: Exception) {}
                         }
@@ -700,7 +780,13 @@ class LocalFakeServer(private val apiKey: String) {
      * 这样换号成功时客户端**看不到**上一个账号的报错（否则它会先收到 `[DONE]` 又来数据）。
      * 已经在流里的半截回答无法撤回，所以**只允许在未输出时换**，且只换一次。
      */
-    private fun streamingChat(out: OutputStream, body: String, cred: TraeAuthStore.Cred, sock: java.net.Socket) {
+    private fun streamingChat(
+        out: OutputStream,
+        body: String,
+        cred: TraeAuthStore.Cred,
+        sock: java.net.Socket,
+        cancel: CancelSignal,
+    ) {
         // 请求体是信任边界：空体/非法 JSON 必须回 400，绝不能让 JSONException 冒泡
         // 到连接线程（那样会杀掉整个进程）。
         val src = try {
@@ -768,11 +854,13 @@ class LocalFakeServer(private val apiKey: String) {
                         pending.clear()
                     }
                 }
-            }, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
+            }, cancel = cancel, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
                 onQueueEnd = { onQueueEnd?.invoke(queueKey) },
                 onResult = { u, e -> usage = u; err = e })
             // 本次流已结束（或即将换号重试）：从排队弹窗的合并列表里移除这条请求
             onQueueEnd?.invoke(queueKey)
+            // 客户端已取消：不换号、不记用量、不再给已断开的连接补写任何内容，尽快归还连接位。
+            if (cancel.isCancelled) return
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {

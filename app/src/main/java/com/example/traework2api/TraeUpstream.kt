@@ -12,6 +12,40 @@ import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
 
 /**
+ * 上游请求取消信号：客户端断开/取消对话时调用 [cancel]，
+ * 立即 cancel 已注册的 OkHttp Call —— 阻塞在排队或读 SSE 的线程会立刻抛异常退出，
+ * 不会再占着连接位（悬浮窗「转发中」计数）和排队列表。
+ */
+class CancelSignal {
+    @Volatile
+    var isCancelled: Boolean = false
+        private set
+    private val calls = ArrayList<okhttp3.Call>()
+
+    fun register(call: okhttp3.Call) {
+        val cancelNow = synchronized(this) {
+            if (isCancelled) true else { calls.add(call); false }
+        }
+        if (cancelNow) runCatching { call.cancel() }
+    }
+
+    @Synchronized
+    fun unregister(call: okhttp3.Call) {
+        calls.remove(call)
+    }
+
+    fun cancel() {
+        val pending: List<okhttp3.Call> = synchronized(this) {
+            if (isCancelled) emptyList() else {
+                isCancelled = true
+                ArrayList(calls).also { calls.clear() }
+            }
+        }
+        for (c in pending) runCatching { c.cancel() }
+    }
+}
+
+/**
  * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
  * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
@@ -799,6 +833,19 @@ object TraeUpstream {
      * 每个 check 对应一个真实踩过/差点踩到的坑。
      */
     fun selfCheck() {
+        // 客户端取消信号：已注册和取消后才注册的 Call 都必须被 cancel（否则队列/连接位清不掉）
+        run {
+            val sig = CancelSignal()
+            val first = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
+            sig.register(first)
+            sig.cancel()
+            check(first.isCanceled()) { "自检失败：CancelSignal.cancel() 必须取消已注册的上游 Call" }
+            val late = client.newCall(Request.Builder().url("http://127.0.0.1:1/").build())
+            sig.register(late)
+            check(late.isCanceled()) { "自检失败：cancel 之后注册的 Call 也必须立即取消" }
+            sig.unregister(first)
+        }
+
         // 流内错误帧必须是 OpenAI 形状（`data: {"error":…}` + `[DONE]`），不能是
         // `event: error` + 字符串 data：后者到客户端只会解析失败并被静默丢弃。
         run {
@@ -1125,12 +1172,13 @@ object TraeUpstream {
         uid: String,
         region: TraeRegion,
         out: (String) -> Unit,
+        cancel: CancelSignal? = null,
         onQueue: (Int) -> Unit = {},
         onQueueEnd: () -> Unit = {},
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         if (region != TraeRegion.CN) {
-            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL)
+            TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.INTL, cancel)
             return
         }
         // CN：先旧直连（单 POST，实测 1.0~1.5s、prompt ~35 token），它失败且**还没吐正文**时
@@ -1149,7 +1197,7 @@ object TraeUpstream {
             out(s)
         }
         try {
-            soloChat(prepared, traeToken, uid, region, guarded, onQueue, leaveQueue) { u, e ->
+            soloChat(prepared, traeToken, uid, region, guarded, onQueue, leaveQueue, cancel) { u, e ->
                 settled = true; usage = u; err = e
             }
         } catch (e: Exception) {
@@ -1158,6 +1206,7 @@ object TraeUpstream {
         }
         // 旧直连已经结束（或失败即将回落）：排队态必须现在结束，不能跟着换通道继续挂着。
         leaveQueue()
+        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         if (settled && err == null) { onResult(usage, null); return }
         if (emitted) {
             // 已经吐过正文：换通道会把两段不连贯的内容拼进同一个流，如实报错。
@@ -1167,7 +1216,7 @@ object TraeUpstream {
             return
         }
         android.util.Log.w(TAG, "旧直连失败($err)，回落 remote/v1")
-        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN)
+        TraeIntlUpstream.chatStream(prepared, traeToken, uid, out, onResult, TraeIntlUpstream.CN, cancel)
     }
 
     /**
@@ -1185,6 +1234,7 @@ object TraeUpstream {
         out: (String) -> Unit,
         onQueue: (Int) -> Unit,
         onQueueEnd: () -> Unit,
+        cancel: CancelSignal? = null,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         // 复制一份再补 session_id：不污染调用方的 prepared（回落 remote/v1 还要用它）。
@@ -1199,16 +1249,22 @@ object TraeUpstream {
             .post(body.toString().toRequestBody("application/json".toMediaType()))
             .solo(traeToken, stream = true, uid = uid, region = region)
             .build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                val t = (resp.body?.string() ?: "").take(200)
-                android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
-                onQueueEnd()
-                onResult(null, "solo:http:${resp.code}")
-                return
+        val call = client.newCall(req)
+        cancel?.register(call)
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val t = (resp.body?.string() ?: "").take(200)
+                    android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
+                    onQueueEnd()
+                    onResult(null, "solo:http:${resp.code}")
+                    return
+                }
+                val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
+                streamSse(br, out, onResult, onQueue, onQueueEnd)
             }
-            val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-            streamSse(br, out, onResult, onQueue, onQueueEnd)
+        } finally {
+            cancel?.unregister(call)
         }
     }
 

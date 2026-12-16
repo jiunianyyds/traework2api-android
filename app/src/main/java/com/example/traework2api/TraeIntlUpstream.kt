@@ -242,7 +242,9 @@ object TraeIntlUpstream {
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
         cfg: Cfg = INTL,
+        cancel: CancelSignal? = null,
     ) {
+        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         val userText = if (cfg.embedHistory) conversationText(prepared) else promptOf(prepared)
         if (userText.isBlank()) {
             out(TraeUpstream.errorFrame("请求里没有 user 消息内容", "invalid_request_error"))
@@ -258,12 +260,14 @@ object TraeIntlUpstream {
         val ts = toolSetting(prepared)
         val created: CreateResult
         try {
-            created = createSession(body, ts, traeToken, cfg)
+            created = createSession(body, ts, traeToken, cfg, cancel)
         } catch (e: Exception) {
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
             out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
             onResult(null, "intl_create:exception")
             return
         }
+        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         if (created.messageId == NO_SESSION) {
             android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
             out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}", "intl_create_${created.sessionId}"))
@@ -282,15 +286,22 @@ object TraeIntlUpstream {
         // ---------- ② commit（少了它模型不会生成） ----------
         try {
             val cb = JSONObject().put("title", userText.take(80)).toString()
-            client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg)).execute().use { r ->
-                if (!r.isSuccessful) {
-                    val t = r.body?.string().orEmpty()
-                    out(TraeUpstream.errorFrame("${cfg.label} commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
-                    onResult(null, "intl_commit:${r.code}")
-                    return
+            val commitCall = client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg))
+            cancel?.register(commitCall)
+            try {
+                commitCall.execute().use { r ->
+                    if (!r.isSuccessful) {
+                        val t = r.body?.string().orEmpty()
+                        out(TraeUpstream.errorFrame("${cfg.label} commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
+                        onResult(null, "intl_commit:${r.code}")
+                        return
+                    }
                 }
+            } finally {
+                cancel?.unregister(commitCall)
             }
         } catch (e: Exception) {
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
             out(TraeUpstream.errorFrame("${cfg.label} commit 异常: ${e.javaClass.simpleName}", "intl_commit_exception"))
             onResult(null, "intl_commit:exception")
             return
@@ -302,16 +313,23 @@ object TraeIntlUpstream {
             .header("Accept", "text/event-stream")
             .build()
         try {
-            client.newCall(evReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val t = resp.body?.string().orEmpty()
-                    out(TraeUpstream.errorFrame("${cfg.label}事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
-                    onResult(null, "intl_events:${resp.code}")
-                    return
+            val eventCall = client.newCall(evReq)
+            cancel?.register(eventCall)
+            try {
+                eventCall.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val t = resp.body?.string().orEmpty()
+                        out(TraeUpstream.errorFrame("${cfg.label}事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
+                        onResult(null, "intl_events:${resp.code}")
+                        return
+                    }
+                    streamEvents(resp.body!!.source(), out, onResult)
                 }
-                streamEvents(resp.body!!.source(), out, onResult)
+            } finally {
+                cancel?.unregister(eventCall)
             }
         } catch (e: Exception) {
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
             out(TraeUpstream.errorFrame("${cfg.label}事件流异常: ${e.javaClass.simpleName}: ${e.message}", "intl_events_exception"))
             onResult(null, "intl_events:exception")
         }
@@ -331,23 +349,42 @@ object TraeIntlUpstream {
      * 建会话。成功返回 `(sid, mid)`；失败返回 `(HTTP码字符串, NO_SESSION, 响应体)`。
      * `toolSetting` 是未实测的尽力字段：带了它被拒 → 摘掉重试一次（保证聊天本身不受影响）。
      */
-    private fun createSession(body: String, toolSetting: String?, token: String, cfg: Cfg): CreateResult {
-        val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg)
-        return if (first.messageId != NO_SESSION || toolSetting == null) first
-               else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg)
+    private fun createSession(
+        body: String,
+        toolSetting: String?,
+        token: String,
+        cfg: Cfg,
+        cancel: CancelSignal?,
+    ): CreateResult {
+        val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg, cancel)
+        return if (first.messageId != NO_SESSION || toolSetting == null || cancel?.isCancelled == true) first
+               else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg, cancel)
     }
 
-    private fun tryCreate(url: String, token: String, body: String, toolSetting: String?, cfg: Cfg): CreateResult {
+    private fun tryCreate(
+        url: String,
+        token: String,
+        body: String,
+        toolSetting: String?,
+        cfg: Cfg,
+        cancel: CancelSignal?,
+    ): CreateResult {
         val payload = if (toolSetting == null) body
                       else JSONObject(body).put("tool_plus_setting", toolSetting).toString()
-        client.newCall(postJson(url, token, payload, cfg)).execute().use { it ->
-            val t = it.body?.string().orEmpty()
-            if (!it.isSuccessful) return CreateResult(it.code.toString(), NO_SESSION, t)
-            val data = JSONObject(t).optJSONObject("data")
-            return CreateResult(
-                data?.optString("chat_session_id", "").orEmpty(),
-                data?.optString("message_id", "").orEmpty(),
-            )
+        val call = client.newCall(postJson(url, token, payload, cfg))
+        cancel?.register(call)
+        try {
+            call.execute().use { it ->
+                val t = it.body?.string().orEmpty()
+                if (!it.isSuccessful) return CreateResult(it.code.toString(), NO_SESSION, t)
+                val data = JSONObject(t).optJSONObject("data")
+                return CreateResult(
+                    data?.optString("chat_session_id", "").orEmpty(),
+                    data?.optString("message_id", "").orEmpty(),
+                )
+            }
+        } finally {
+            cancel?.unregister(call)
         }
     }
 
