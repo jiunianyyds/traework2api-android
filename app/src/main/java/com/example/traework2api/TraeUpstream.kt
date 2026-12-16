@@ -39,6 +39,14 @@ object TraeUpstream {
     private val UG_HOST: String get() = region.ugHost
 
     const val EP_MODELS = "/api/ide/v1/get_detail_param"
+    /**
+     * 远端名录：官方客户端「模型选择器」真正读的那一份，按 function 分组。
+     *
+     * 详细表（[EP_MODELS]）永远比它多（内部件 `title_generation` / `input_optimization`…）或少
+     * （主 function 下没有 `deepseek-v4.1-flash-1214` 等 5 个），所以**名单与顺序以它为准**，
+     * 详细表只用来补倍率/会员/促销标签（见 [fetchModels]）。
+     */
+    const val EP_CATALOG = "/api/remote/v1/models"
     /** 旧直连聊天端点（CN 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
@@ -57,7 +65,14 @@ object TraeUpstream {
 
     const val APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
     const val IDE_VERSION = TraeRegion.IDE_VERSION
-    const val IDE_VERSION_CODE = "20260716"
+    /**
+     * 上游按版本码**决定给哪张模型配置表**（2026-12-16 实测，同一账号同一 function）：
+     * `20260716` 时 `solo_agent` 只有 53 项、没有 `deepseek-v4.1-flash-1214`；`20260820` 多出
+     * `qwen3.8-flash`；`20261001` 多出 `Kuka-T`；`20261201` 起 86 项、官方 24 个模型齐全。
+     * 拿旧版本码调新模型不报 HTTP 错误，而是流内 `code=4001` —— **列表和实际可用性是同一张表**，
+     * 所以版本码必须跟着官方客户端走，不能停在旧值。
+     */
+    const val IDE_VERSION_CODE = "20261201"
     const val DEVICE_BRAND = "83DG"
     const val OS_VERSION = "Windows 11 Pro"
     /**
@@ -69,6 +84,9 @@ object TraeUpstream {
      * 工具调用也无回归 —— 所以全局换过来是"白捡"新模型。
      */
     const val FUNCTION = "solo_work_remote"
+
+    /** 官方客户端「内置模型」用的 function：24 个模型全在这一组（远端名录与详细表都是）。 */
+    const val AGENT_FUNCTION = "solo_agent"
 
     /**
      * 请求没带 model 时用的默认模型。
@@ -496,17 +514,18 @@ object TraeUpstream {
     }
 
     /**
-     * 拉上游真实模型表（`get_detail_param`，照抄 reference/traework2api 的 FetchModels）。
+     * 拉上游真实模型表。**名单与顺序**来自远端名录（[EP_CATALOG] 的 [AGENT_FUNCTION] 组，
+     * 就是官方客户端「内置模型」那 24 个），倍率/会员/促销标签来自详细表（[EP_MODELS]）。
      *
-     * 上游按 `function` **分组**返回：App 聊天走 [FUNCTION]（`solo_work_remote`），官方客户端用的却是
-     * `solo_agent`。2026-12-16 实测：`deepseek-v4.1-flash-1214` / `doubao-seed-2.2-turbo` /
-     * `Doubao-Seed-Code` / `qwen3.8-flash` / `Kuka-T` 这 5 个内置模型只在 `solo_agent` 里，
-     * 只拉 `solo_work_remote` 会比官方少 5 个（当时 App 19 个、官方 24 个）。所以两组都拉、
-     * 按 id 去重（`solo_agent` 在前），聊天通道本身不变。
+     * 为什么不能只拉详细表（2026-12-16 实测）：
+     *  - 主 function [FUNCTION]（`solo_work_remote`）只有 19 个，缺 `deepseek-v4.1-flash-1214` 等 5 个；
+     *  - `solo_agent` 的详细表有 86 项，混着 `title_generation` / `input_optimization` 这类内部件
+     *    （[isChatModel] 的判据排不掉），两组并集端出去就是上次那版"26 个"。
+     * 远端名录拿不到时退回主 function 一家的详细表（19 个），不拿并集凑数。
      *
      * 返回 OpenAI `/v1/models` 形状的数组（id/name/config_name/context_length/object/owned_by/created，
-     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo）；
-     * 两个分组都失败/解析出空表返回 null —— **调用方必须保留旧表**，空表覆盖会让所有客户端看不到模型。
+     * 外加 rate/original_rate/discount/multimodal/thinking/member_only/promo/function）；
+     * 全部失败/解析出空表返回 null —— **调用方必须保留旧表**，空表覆盖会让所有客户端看不到模型。
      *
      * token 只进内存与请求头，绝不落日志。
      */
@@ -515,49 +534,123 @@ object TraeUpstream {
         // 表也走同一个 SOLO 端点，只有 CN 实测过。
         val reg = region
         if (!reg.canQueryQuota) return null
-        val groups = ArrayList<JSONArray>()
-        for (fn in listOf("solo_agent", FUNCTION)) {
-            val body = JSONObject()
-                .put("function", fn)
-                .put("config_names", JSONObject.NULL)
-                .put("need_prompt", false)
-                .put("current_config_info", JSONObject.NULL)
-                .put("poly_prompt", true)
-                .put("mode_type", JSONObject.NULL)
-                .put("agent_type", JSONObject.NULL)
-            val req = Request.Builder()
-                .url(reg.agentHost + EP_MODELS)
-                .post(body.toString().toRequestBody("application/json".toMediaType()))
-                .solo(tok, stream = false, uid = uid, region = reg)
-                .build()
-            try {
-                client.newCall(req).execute().use { r ->
-                    val text = r.body?.string().orEmpty()
-                    if (!r.isSuccessful) {
-                        android.util.Log.w(TAG, "拉模型表失败($fn): http ${r.code} ${text.take(200)}")
-                    } else {
-                        // 单个分组解析失败/为空不影响另一个分组：整表只要不是全空就照常更新。
-                        parseModels(JSONObject(text))?.let { groups.add(it) }
-                    }
-                }
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "拉模型表异常($fn): ${e.javaClass.simpleName}: ${e.message}")
-            }
-        }
-        return mergeById(groups)
+        val main = fetchDetail(tok, uid, reg, FUNCTION)
+        val agent = fetchDetail(tok, uid, reg, AGENT_FUNCTION)
+        val catalog = fetchCatalog(tok, uid, reg)
+        return if (catalog != null) mergeCatalog(catalog, agent, main) else main
     }
 
-    /** 多个分组的模型表按 id 去重合并（靠前的分组优先）；全空返回 null。 */
-    internal fun mergeById(lists: List<JSONArray>): JSONArray? {
-        val out = JSONArray()
-        val seen = HashSet<String>()
-        for (list in lists) {
+    /** 单个 function 的详细表（已按 [isChatModel] 过滤）；请求失败/空表返回 null。 */
+    private fun fetchDetail(tok: String, uid: String, reg: TraeRegion, fn: String): JSONArray? {
+        val body = JSONObject()
+            .put("function", fn)
+            .put("config_names", JSONObject.NULL)
+            .put("need_prompt", false)
+            .put("current_config_info", JSONObject.NULL)
+            .put("poly_prompt", true)
+            .put("mode_type", JSONObject.NULL)
+            .put("agent_type", JSONObject.NULL)
+        val req = Request.Builder()
+            .url(reg.agentHost + EP_MODELS)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .solo(tok, stream = false, uid = uid, region = reg)
+            .build()
+        return try {
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    android.util.Log.w(TAG, "拉模型表失败($fn): http ${r.code} ${text.take(200)}")
+                    null
+                } else parseModels(JSONObject(text))
+            }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "拉模型表异常($fn): ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 远端名录里 [AGENT_FUNCTION] 组的模型，官方顺序：`Triple(id, 展示名, 上下文窗口)`。
+     * `functions` 必须显式带上 —— 不带只回 `solo_coder` 一组。失败/缺组返回 null。
+     */
+    private fun fetchCatalog(tok: String, uid: String, reg: TraeRegion): List<Triple<String, String, Long>>? {
+        val req = Request.Builder()
+            .url(reg.agentHost + EP_CATALOG + "?functions=$AGENT_FUNCTION,$FUNCTION")
+            .get()
+            .solo(tok, stream = false, uid = uid, region = reg)
+            .build()
+        return try {
+            client.newCall(req).execute().use { r ->
+                val text = r.body?.string().orEmpty()
+                if (!r.isSuccessful) {
+                    android.util.Log.w(TAG, "拉远端名录失败: http ${r.code} ${text.take(200)}")
+                    return null
+                }
+                val groups = JSONObject(text).optJSONObject("data")?.optJSONArray("list") ?: return null
+                val out = ArrayList<Triple<String, String, Long>>()
+                for (g in 0 until groups.length()) {
+                    val group = groups.optJSONObject(g) ?: continue
+                    if (group.optString("function") != AGENT_FUNCTION) continue
+                    val models = group.optJSONArray("models") ?: continue
+                    for (i in 0 until models.length()) {
+                        val m = models.optJSONObject(i) ?: continue
+                        val id = m.optString("name", "").trim()
+                        if (id.isEmpty()) continue
+                        val ctx = m.optJSONObject("context_window_tokens")?.optLong("dev", 0L) ?: 0L
+                        out.add(Triple(id, m.optString("display_name", "").trim(), ctx))
+                    }
+                }
+                if (out.isEmpty()) null else out
+            }
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "拉远端名录异常: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * 以远端名录为骨架合并详细表：顺序/展示名跟名录，倍率/会员/促销跟详细表
+     * （[AGENT_FUNCTION] 优先，缺的才找主 function）；名录里有而详细表没有的照样保留。
+     * 每个条目写上归属 `function`：主表里有就走 [FUNCTION]，否则走 [AGENT_FUNCTION]
+     * —— 聊天必须按归属回放，发错 function 上游回 HTTP 200 但流内 `code=4001`。
+     */
+    internal fun mergeCatalog(
+        catalog: List<Triple<String, String, Long>>,
+        agent: JSONArray?,
+        main: JSONArray?,
+    ): JSONArray? {
+        val byId = HashMap<String, JSONObject>()
+        for (list in listOfNotNull(agent, main)) {
             for (i in 0 until list.length()) {
                 val m = list.optJSONObject(i) ?: continue
-                if (seen.add(m.optString("id"))) out.put(m)
+                byId.putIfAbsent(m.optString("id"), m)
             }
         }
+        val mainIds = HashSet<String>()
+        if (main != null) for (i in 0 until main.length()) {
+            mainIds.add(main.optJSONObject(i)?.optString("id") ?: "")
+        }
+        val out = JSONArray()
+        for ((id, name, ctx) in catalog) {
+            val m = byId[id] ?: JSONObject()
+                .put("id", id).put("name", id).put("config_name", id)
+                .put("context_length", if (ctx > 0L) ctx else 131072L)
+                .put("multimodal", false).put("thinking", false).put("member_only", false)
+                .put("object", "model").put("owned_by", "trae-solo").put("created", 1753600000)
+            if (name.isNotEmpty()) m.put("name", name)
+            m.put("function", if (id in mainIds) FUNCTION else AGENT_FUNCTION)
+            out.put(m)
+        }
         return if (out.length() == 0) null else out
+    }
+
+    /** 模型表里这个 id 的归属 function；没记录返回 null（调用方沿用默认 [FUNCTION]）。 */
+    internal fun functionOf(models: JSONArray, id: String): String? {
+        for (i in 0 until models.length()) {
+            val m = models.optJSONObject(i) ?: continue
+            if (m.optString("id") == id) return m.optString("function", "").takeIf { it.isNotEmpty() }
+        }
+        return null
     }
 
     /**
@@ -856,14 +949,31 @@ object TraeUpstream {
             "自检失败：上游没有促销字段时不该带 promo"
         }
 
-        // 分组合并：按 id 去重、靠前的分组优先；全空返回 null（否则会把旧表覆盖成空）
-        val merged = mergeById(listOf(
-            JSONArray().put(JSONObject().put("id", "a")).put(JSONObject().put("id", "b")),
-            JSONArray().put(JSONObject().put("id", "b")).put(JSONObject().put("id", "c"))))!!
-        check(merged.length() == 3 && merged.getJSONObject(1).getString("id") == "b") {
-            "自检失败：分组合并应按 id 去重且保留先到的条目"
+        // 远端名录合并：顺序/展示名跟名录、标签跟详细表、归属 function 跟着走
+        run {
+            val agent = JSONArray()
+                .put(JSONObject().put("id", "new").put("name", "新模型").put("member_only", true))
+                .put(JSONObject().put("id", "old").put("name", "旧模型"))
+            val main = JSONArray().put(JSONObject().put("id", "old").put("name", "旧模型"))
+            val merged = mergeCatalog(
+                listOf(Triple("new", "新模型", 1000L), Triple("old", "旧模型", 2000L), Triple("ghost", "名录独有", 3000L)),
+                agent, main)!!
+            check(merged.length() == 3 && merged.getJSONObject(0).getString("id") == "new") {
+                "自检失败：合并结果应按名录顺序，且保留名录独有的项"
+            }
+            check(merged.getJSONObject(0).getBoolean("member_only")) { "自检失败：详细表的标签应保留" }
+            check(merged.getJSONObject(0).getString("function") == AGENT_FUNCTION &&
+                merged.getJSONObject(1).getString("function") == FUNCTION) {
+                "自检失败：归属 function 应按主表里有没有它来定"
+            }
+            check(merged.getJSONObject(2).getLong("context_length") == 3000L) {
+                "自检失败：名录独有项应带名录的上下文窗口"
+            }
+            check(functionOf(merged, "new") == AGENT_FUNCTION && functionOf(merged, "nope") == null) {
+                "自检失败：functionOf 应按 id 查、查不到返回 null"
+            }
+            check(mergeCatalog(emptyList(), agent, main) == null) { "自检失败：空名录不应产出表（否则会覆盖旧表）" }
         }
-        check(mergeById(emptyList()) == null) { "自检失败：全空合并应返回 null" }
 
         // 签到状态解析：用**上游真实返回**当 fixture（2026-09-25 真账号 dump 的原文）
         val real = parseCheckin(JSONObject(
@@ -989,6 +1099,9 @@ object TraeUpstream {
         // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
         val body = JSONObject(prepared.toString())
         if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
+        // 归属 function 回放：模型表里记了它挂在哪一组就发哪一组（发错上游回 HTTP 200 但流内 4001）。
+        // 只改旧直连这份副本；回落 remote/v1 仍用 prepared 里的默认 function（那条通道已实测）。
+        functionOf(ModelsRepo.current(), body.optString("config_name"))?.let { body.put("function", it) }
         val req = Request.Builder()
             .url(region.agentHost + EP_CHAT)
             .post(body.toString().toRequestBody("application/json".toMediaType()))
