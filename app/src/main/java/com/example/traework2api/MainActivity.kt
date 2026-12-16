@@ -2,6 +2,7 @@ package com.example.traework2api
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -71,6 +72,8 @@ class MainActivity : Activity() {
 
         /** 二级页「保活设置」的 onSaveInstanceState 标记值。 */
         private const val SUB_KEEP_ALIVE = "keepalive"
+        /** 后台隐藏：从最近任务列表移除 App，服务照常在后台运行（默认关闭）。 */
+        private const val PREF_HIDE_FROM_RECENTS = "hide_from_recents"
         /** 二级页「账号详情」的标记值（值 = uid）。 */
         private const val SUB_ACCOUNT_DETAIL = "acctdetail"
         /** 二级页「账号设置」的 onSaveInstanceState 标记值。 */
@@ -367,6 +370,7 @@ class MainActivity : Activity() {
         root.addView(navBar, navLp)
 
         setContentView(root)
+        applyHideFromRecents(hideFromRecentsEnabled())
         // 重建时回到原处：切亮暗（recreate）与系统夜间模式切换都会走到这里，
         // 不恢复的话用户切一下主题就被弹回「概览」，体验很跳。
         val restored = savedInstanceState?.getString(STATE_PAGE)
@@ -2408,6 +2412,22 @@ class MainActivity : Activity() {
                 "下面标 ⚠ 的项会让服务在真机上被系统清掉，建议逐项开启。"), top(8))
         })
 
+        // 后台与显示
+        addView(sectionRow("后台与显示", 0))
+        addView(glassCard(topMargin = 0) {
+            val hidden = hideFromRecentsEnabled()
+            addView(toggleRow(
+                "后台隐藏",
+                "从最近任务列表移除，服务照常在后台跑",
+                hidden
+            ) {
+                val next = !hideFromRecentsEnabled()
+                setHideFromRecents(next)
+                toast(if (next) "后台隐藏已开启：服务仍在后台运行" else "后台隐藏已关闭：最近任务中重新显示")
+            })
+            addView(captionText("只是从最近任务列表移除，不会阻止系统在「设置 → 应用」里显示本 App，也不影响网关运行。可从桌面图标或通知栏回到本页关闭。"), top(8))
+        })
+
         // 一键配置
         val autoCount = pending.count { it.autoOpenable }
         addView(glassCard {
@@ -2737,6 +2757,26 @@ class MainActivity : Activity() {
             }, weighted())
             addView(Switch(this@MainActivity, on) { onToggle() }, lp(-2, -2))
         }
+
+    private fun hideFromRecentsEnabled(): Boolean =
+        getSharedPreferences("traework2api_prefs", MODE_PRIVATE)
+            .getBoolean(PREF_HIDE_FROM_RECENTS, false)
+
+    private fun setHideFromRecents(enabled: Boolean) {
+        getSharedPreferences("traework2api_prefs", MODE_PRIVATE)
+            .edit().putBoolean(PREF_HIDE_FROM_RECENTS, enabled).apply()
+        applyHideFromRecents(enabled)
+    }
+
+    /** 只从最近任务列表隐藏当前任务；不影响服务、通知、桌面图标与「设置→应用」。 */
+    private fun applyHideFromRecents(enabled: Boolean) {
+        runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            am.appTasks.firstOrNull()?.setExcludeFromRecents(enabled)
+        }.onFailure {
+            android.util.Log.w("MainActivity", "后台隐藏设置失败: ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
 
     // ------------------------------------------------------------------
     // 底层数据 / 生命周期（保持原逻辑）
