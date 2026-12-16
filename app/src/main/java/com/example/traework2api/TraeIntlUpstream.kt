@@ -53,6 +53,7 @@ import java.util.concurrent.TimeUnit
  */
 object TraeIntlUpstream {
 
+    private const val TAG = "TraeIntlUpstream"
     private const val EP_SESSIONS = "/api/remote/v1/chat_sessions"
 
     /**
@@ -70,12 +71,14 @@ object TraeIntlUpstream {
         val appVersion: String,
         val appLanguage: String,
         val embedHistory: Boolean,
+        /** 报错文案里的通道名；CN 回落共用本文件，不能写死“国际服”。 */
+        val label: String,
     )
 
     val INTL = Cfg("https://core-normal.trae.ai", "US", "https://work.trae.ai",
-        "solo_work_remote", "marscode-us", "1.0.0.63", "en", false)
+        "solo_work_remote", "marscode-us", "1.0.0.63", "en", false, "国际服")
     val CN = Cfg("https://trae-api-cn.mchost.guru", "CN", null,
-        "solo_agent", "marscode-cn", "20261124", "zh-cn", true)
+        "solo_agent", "marscode-cn", "20261124", "zh-cn", true, "国内服 remote/v1")
 
     /** 与账号区域无关；国际服 web 端固定用这组头。 */
     private const val UA_WEB =
@@ -253,23 +256,24 @@ object TraeIntlUpstream {
         // ---------- ① 建会话（带 tools 失败就摘掉重试一次，工具字段是尽力而为） ----------
         val body = createBody(userText, model, uid, reuse ?: "", cfg)
         val ts = toolSetting(prepared)
-        val created: Pair<String, String>
+        val created: CreateResult
         try {
             created = createSession(body, ts, traeToken, cfg)
         } catch (e: Exception) {
-            out(TraeUpstream.errorFrame("国际服建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
+            out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
             onResult(null, "intl_create:exception")
             return
         }
-        if (created.second == NO_SESSION) {
-            out(TraeUpstream.errorFrame("国际服建会话失败 http ${created.first}", "intl_create_${created.first}"))
-            onResult(null, "intl_create:${created.first}")
+        if (created.messageId == NO_SESSION) {
+            android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
+            out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}", "intl_create_${created.sessionId}"))
+            onResult(null, "intl_create:${created.sessionId}")
             return
         }
-        val sid = created.first
-        val mid = created.second
+        val sid = created.sessionId
+        val mid = created.messageId
         if (sid.isBlank()) {
-            out(TraeUpstream.errorFrame("国际服建会话未返回 chat_session_id", "intl_create_no_session"))
+            out(TraeUpstream.errorFrame("${cfg.label}建会话未返回 chat_session_id", "intl_create_no_session"))
             onResult(null, "intl_create:no_session")
             return
         }
@@ -281,13 +285,13 @@ object TraeIntlUpstream {
             client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg)).execute().use { r ->
                 if (!r.isSuccessful) {
                     val t = r.body?.string().orEmpty()
-                    out(TraeUpstream.errorFrame("国际服 commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
+                    out(TraeUpstream.errorFrame("${cfg.label} commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
                     onResult(null, "intl_commit:${r.code}")
                     return
                 }
             }
         } catch (e: Exception) {
-            out(TraeUpstream.errorFrame("国际服 commit 异常: ${e.javaClass.simpleName}", "intl_commit_exception"))
+            out(TraeUpstream.errorFrame("${cfg.label} commit 异常: ${e.javaClass.simpleName}", "intl_commit_exception"))
             onResult(null, "intl_commit:exception")
             return
         }
@@ -301,38 +305,49 @@ object TraeIntlUpstream {
             client.newCall(evReq).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     val t = resp.body?.string().orEmpty()
-                    out(TraeUpstream.errorFrame("国际服事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
+                    out(TraeUpstream.errorFrame("${cfg.label}事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
                     onResult(null, "intl_events:${resp.code}")
                     return
                 }
                 streamEvents(resp.body!!.source(), out, onResult)
             }
         } catch (e: Exception) {
-            out(TraeUpstream.errorFrame("国际服事件流异常: ${e.javaClass.simpleName}: ${e.message}", "intl_events_exception"))
+            out(TraeUpstream.errorFrame("${cfg.label}事件流异常: ${e.javaClass.simpleName}: ${e.message}", "intl_events_exception"))
             onResult(null, "intl_events:exception")
         }
     }
 
     /**
-     * 建会话。返回 `(sid, mid)`；建会话**失败**时返回 `(HTTP码字符串, NO_SESSION)`。
+     * 建会话结果；失败时 [sessionId] 存 HTTP 状态码字符串、[messageId] 为 [NO_SESSION]、
+     * [errorBody] 为上游响应体（供日志定位 409 等原因）。
+     */
+    private data class CreateResult(
+        val sessionId: String,
+        val messageId: String,
+        val errorBody: String = "",
+    )
+
+    /**
+     * 建会话。成功返回 `(sid, mid)`；失败返回 `(HTTP码字符串, NO_SESSION, 响应体)`。
      * `toolSetting` 是未实测的尽力字段：带了它被拒 → 摘掉重试一次（保证聊天本身不受影响）。
      */
-    private fun createSession(body: String, toolSetting: String?, token: String, cfg: Cfg): Pair<String, String> {
+    private fun createSession(body: String, toolSetting: String?, token: String, cfg: Cfg): CreateResult {
         val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg)
-        val r = if (first.second != NO_SESSION || toolSetting == null) first
-                else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg)
-        return r
+        return if (first.messageId != NO_SESSION || toolSetting == null) first
+               else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg)
     }
 
-    private fun tryCreate(url: String, token: String, body: String, toolSetting: String?, cfg: Cfg): Pair<String, String> {
+    private fun tryCreate(url: String, token: String, body: String, toolSetting: String?, cfg: Cfg): CreateResult {
         val payload = if (toolSetting == null) body
                       else JSONObject(body).put("tool_plus_setting", toolSetting).toString()
         client.newCall(postJson(url, token, payload, cfg)).execute().use { it ->
             val t = it.body?.string().orEmpty()
-            if (!it.isSuccessful) return it.code.toString() to NO_SESSION
+            if (!it.isSuccessful) return CreateResult(it.code.toString(), NO_SESSION, t)
             val data = JSONObject(t).optJSONObject("data")
-            return data?.optString("chat_session_id", "").orEmpty() to
-                   data?.optString("message_id", "").orEmpty()
+            return CreateResult(
+                data?.optString("chat_session_id", "").orEmpty(),
+                data?.optString("message_id", "").orEmpty(),
+            )
         }
     }
 
@@ -676,6 +691,9 @@ object TraeIntlUpstream {
         // ---- 区域配置：CN 拍平历史、INTL 不拍平；host 不串 ----
         check(CN.embedHistory && !INTL.embedHistory) { "自检失败：历史拍平开关区域配错" }
         check(CN.host != INTL.host && CN.userRegion == "CN") { "自检失败：CN/INTL host 或 region 配错" }
+        check(CN.label == "国内服 remote/v1" && INTL.label == "国际服") {
+            "自检失败：建会话报错文案的区域名配错"
+        }
         check(sessionKey(single, CN) != sessionKey(single, INTL)) { "自检失败：会话 key 必须按区域隔离" }
 
         // ---- done 提前收尾（省掉上游 done 后固定 5s 的空等）----

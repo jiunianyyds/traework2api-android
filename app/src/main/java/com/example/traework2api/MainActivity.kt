@@ -2359,7 +2359,7 @@ class MainActivity : Activity() {
         val lines = runCatching {
             val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "200"))
             proc.inputStream.bufferedReader().readLines()
-                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") }
+                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") || it.contains("TraeIntlUpstream") }
                 .takeLast(60)
                 .reversed()   // logcat 是时间正序；排障要看的是「刚刚发生了什么」，放顶上
         }.getOrDefault(listOf("（读不到系统日志）"))
