@@ -3,6 +3,86 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.66] - 2026-12-17
+`versionName` 0.4.65 → **0.4.66**、`versionCode` 69 → **70**。
+
+修复客户端点“停止/取消对话”后服务端仍挂在上游排队里：悬浮窗继续显示「转发中 · N」、排队弹窗继续统计旧请求。
+
+1. **监听客户端断开**（`LocalFakeServer.kt`）：新增 `watchClientDisconnect()`，请求体读完后监听本地连接；客户端取消/关闭连接读到 EOF 或异常即触发取消。正常响应结束时先置 `finished=true`，避免正常关闭连接被误判为取消。
+2. **上游请求取消信号**（`TraeUpstream.kt` / `TraeIntlUpstream.kt`）：新增 `CancelSignal`，登记并立即 `call.cancel()` 阻塞中的 OkHttp 请求 —— 国服旧直连、remote/v1 建会话、commit、事件流全部接入；取消后不再走换号重试，也不记录错误用量。
+3. **立即清理排队与连接位**（`LocalFakeServer.kt`）：请求被取消时移除 `QueuePopup` 对应条目，连接线程退出归还 `connSlots`，`activeConns` 归零。
+4. **自检**：`LocalFakeServer.selfCheck` 覆盖“客户端断开触发取消 / 正常结束不误取消”；`TraeUpstream.selfCheck` 覆盖取消信号对已注册及取消后注册的 Call 都生效。
+
+> 实测（模拟器 Android 12 / API 32，真实国服账号）：4 个并发 `Kuka-T` 排队请求同时断开，4 条 `客户端已断开，取消上游请求` 日志一一对应，悬浮球从蓝色忙碌恢复绿色空闲，`usage.jsonl` 不新增；流式回复中途第 2 秒断开同样立即取消且不记用量；随后普通 `deepseek-v4.1-flash` 请求正常完成并记录用量。
+
+## [0.4.65] - 2026-12-17
+`versionName` 0.4.64 → **0.4.65**、`versionCode` 68 → **69**。
+
+1. **关闭国际服登录入口**（`MainActivity.kt` / `TraeRegion.kt`）：账号空态与账号设置页的「复制国际服登录链接」按钮保留但置灰禁用（`enabled=false`，无点击监听/按压反馈，不复制不弹提示）；`openLogin` 固定走国服，`TraeRegion.loginEnabled` 对国际服 `requireLogin` 拒绝。已有国际服账号数据与 `TraeIntlUpstream` 代码保留。
+2. **审查修复**：`TraeUpstream.chatStream` 增加 `onQueueEnd`，在首个正文输出/done/error/流结束以及 `soloChat` HTTP 失败时立即结束排队态，避免长回复期间排队条目残留；`QueuePopup.remove` 在多请求时同步刷新数量文案；两处登录步骤文案统一为「1. 复制国服登录链接」；`glassButton` 禁用态不挂点击逻辑。
+3. **开关动画修复**（`ui/Switch.kt` / `MainActivity.kt`）：`Switch` 新增 `onAnimationSettled` 回调；所有开关通过 `redrawingSwitch()` 在 180ms 滑动动画结束后才整页重绘，修复此前只有「后台隐藏」开关能看到动画、其它开关立即重绘打断动画的问题。
+
+> 实测（模拟器 Android 12 / API 32）：国际服按钮 `clickable=false/enabled=false`，点击不改变区域、不复制不弹提示，国服登录链接正常；录屏逐帧确认「自动换号」滑块经过中间位置并继续滑动，状态保存和页面刷新正常。
+
+## [0.4.64] - 2026-12-17
+`versionName` 0.4.63 → **0.4.64**、`versionCode` 67 → **68**。
+
+重写 `ui/Switch.kt` 为手写 Material 3 风格开关：轨道 46×26dp、触摸区 48dp、关闭滑块 16dp / 开启滑块 20dp、开启态纯白圆钮无对勾、主色轨道；颜色走 `Tokens` 语义色；180ms 滑动动画、按下横向拉伸、无过冲。此前尝试引入 `material` 依赖会让 APK 从约 1.7MB 涨到约 7.4MB，故不引入新依赖。
+
+## [0.4.63] - 2026-12-16
+`versionName` 0.4.62 → **0.4.63**、`versionCode` 66 → **67**。
+
+精简「后台隐藏」卡片说明文字（去掉过长解释，避免卡片被撑得过高）。
+
+## [0.4.62] - 2026-12-16
+`versionName` 0.4.61 → **0.4.62**、`versionCode` 65 → **66**。
+
+新增「后台隐藏」开关（`MainActivity.kt`）：位于「更多」→ 保活设置 →「后台与显示」，**默认关闭**；开启后使用 `ActivityManager.AppTask.setExcludeFromRecents` 把 App 从系统最近任务列表移除，网关、通知栏与定时签到照常在后台运行；关闭后最近任务恢复显示。
+
+## [0.4.61] - 2026-12-16
+`versionName` 0.4.60 → **0.4.61**、`versionCode` 64 → **65**。
+
+修正 remote/v1 建会话失败提示：`TraeIntlUpstream` 不再写死“国际服”，改用当前 `cfg.label`（国服回落时报「国服建会话失败」，国际服才报「国际服建会话失败」）；失败日志附带上游响应体（截断 500 字符）便于定位；区域相关状态改用 `TraeRegion` 快照，避免并发切号串区域。
+
+## [0.4.60] - 2026-12-16
+`versionName` 0.4.59 → **0.4.60**、`versionCode` 63 → **64**。
+
+排队弹窗改为 **App 外显示**（`QueuePopup.kt`）：App 在前台时不弹；全局 20 秒最多一条、每条显示 2 秒；多请求合并为「上游排队中，N 个请求，最前还有 X 个」；修正 App 自己前台时误判为后台的问题；无悬浮窗权限时退化为 Toast。
+
+## [0.4.59] - 2026-12-16
+`versionName` 0.4.58 → **0.4.59**、`versionCode` 62 → **63**。
+
+排队提示改为屏幕底部悬浮窗（新增 `QueuePopup.kt`）：首次入队立即显示，之后约每 15 秒更新最新名次；回复正文不再写入排队文字；使用 `TYPE_APPLICATION_OVERLAY`（与悬浮球同一套悬浮窗权限），不叠加多条 Toast。
+
+## [0.4.58] - 2026-12-16
+`versionName` 0.4.57 → **0.4.58**、`versionCode` 61 → **62**。
+
+排队提示去掉 App 内弹窗，改为在回复正文里首次显示 + 每 15 秒一条最新名次（过渡方案，0.4.59 起改为底部悬浮窗、正文不再写排队文字）。
+
+## [0.4.57] - 2026-12-16
+`versionName` 0.4.56 → **0.4.57**、`versionCode` 60 → **61**。
+
+1. **上游排队提示**：`TraeUpstream.streamSse` 解析 `queue_begin` / `request_wait_in_queue`（约每 3 秒重发最新 `position`）/ `progress_notice`，排队态通过 `onQueue` 回调上报，回复正文保持干净；后续 0.4.58～0.4.60 逐步演进为底部悬浮窗。
+2. **模型页调整**：模型行不再显示上下文长度，点开详情显示「最大上下文」；排序改名/新增为「官方排序 / 名称排序 / 积分消耗」。
+
+## [0.4.56] - 2026-12-16
+`versionName` 0.4.55 → **0.4.56**、`versionCode` 59 → **60**。
+
+1. **`/v1/models` 不再对外声明 `context_length`**（`LocalFakeServer` 新增 `withoutContext`）：客户端会把该值预填进上下文设置，而上游 dev 档偏低，带回去会让用户每次手动改。
+2. **模型页排序**（`MainActivity`）：支持官方排序 / 名称排序（A-Z 不分大小写）/ 积分消耗（倍率从少到多，无倍率排最后），并加入排序自检。
+
+## [0.4.55] - 2026-12-16
+`versionName` 0.4.54 → **0.4.55**、`versionCode` 58 → **59**。
+
+1. **模型表改用远端名录**（`TraeUpstream`）：从 `/api/remote/v1/models` 拉取官方 24 个模型并与详细元数据合并，作为唯一正式模型源；请求头版本码对齐 `20261201`。
+2. **按模型归属回放 `function`**：主表模型用 `solo_work_remote`，其余按模型归属 `solo_agent`，避免发错分组导致 HTTP 200 但流内 4001。
+3. 并入 0.4.54 的会员/促销标注：解析 `member_only` 等字段，模型行展示「需会员」「促销」标签。
+
+## [0.4.54] - 2026-12-16（未独立发布 WIP）
+`versionName` 0.4.53 → **0.4.54**、`versionCode` 57 → **58**。
+
+会员/促销标注初版：模型表仍为临时双分组并集、未实测通过；未单独发布，已由 0.4.55 的远端官方名录替代并纳入正式版本。
+
 ## [0.4.53] - 2026-12-11
 `versionName` 0.4.52 → **0.4.53**、`versionCode` 56 → **57**。
 
