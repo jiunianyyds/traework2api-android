@@ -83,11 +83,13 @@ object Gateway {
                 usageMissing = ok && usage == null
             )
         }
-        // 上游排队提示：首次立刻 + 之后每 15 秒一次最新名次，发到屏幕底部悬浮弹窗（不写进回复正文）。
-        s.onQueue = { model, ahead ->
+        // 上游排队提示：走全局单条弹窗（App 外显示，首次立刻后每 20 秒一条最新合并名次、每次停 2 秒），
+// 不写进回复正文。多个请求同时排队时合并成一条显示。
+        s.onQueue = { model, ahead, key ->
             android.util.Log.i(TAG, "上游排队中（$model），前面还有 $ahead 个")
-            QueuePopup.show(app, "上游排队中，前面还有 $ahead 个")
+            QueuePopup.update(app, key, ahead)
         }
+        s.onQueueEnd = { key -> QueuePopup.remove(key) }
         // 每次转发前取「当下有效」的凭证（必要时续期）。服务是长驻的、token 会过期，
         // 不能只在启动/登录/切账号时推一次快照（那样跑够 14 天后全是 401）。
         //
@@ -185,6 +187,7 @@ object Gateway {
         val a = apiKey(ctx)
         check(a.isNotBlank() && a.startsWith("sk-")) { "自检失败：本地 API Key 格式不对" }
         check(a == apiKey(ctx)) { "自检失败：本地 API Key 不稳定（每次取值都变会让所有客户端 401）" }
+        QueuePopup.selfCheck()
         // 注意：这里**不要**顺手调 ModelsRepo.init() —— 它会装入磁盘缓存，
         // 而 MainActivity.onCreate 的 ModelsRepo.selfCheck() 断言"初始必须为空"，
         // 两个自检的先后顺序就成了隐性依赖。缓存装在 Gateway.start() 里（幂等）即可。

@@ -39,9 +39,13 @@ class LocalFakeServer(private val apiKey: String) {
     @Volatile
     var usageRecorder: ((String, String, org.json.JSONObject?, Long, Boolean, String?) -> Unit)? = null
 
-    /** 上游排队回调：首次立刻 + 之后每 15 秒一次最新名次（后台线程）。参数 = model, 前面还排着多少个请求。 */
+    /** 上游排队回调：上游每报一次名次就回调一次（约 3 秒，后台线程）。参数 = model, 前面还排着多少个, 本次请求令牌。 */
     @Volatile
-    var onQueue: ((String, Int) -> Unit)? = null
+    var onQueue: ((String, Int, Any) -> Unit)? = null
+
+    /** 某次流式请求结束（正常/出错/换号前）：按令牌清掉排队记录。 */
+    @Volatile
+    var onQueueEnd: ((Any) -> Unit)? = null
 
     /**
      * 故障转移：上一个账号**在还没吐出任何正文之前**就失败时，问一次"换哪个账号"。
@@ -753,6 +757,7 @@ class LocalFakeServer(private val apiKey: String) {
             var err: String? = null
             // 区域取**这份凭证自己的**（不是全局 current）：换号后 cur 已更新，
             // 传 cur.region 才能保证"token 与 host 同属一个区域"。
+            val queueKey = Any()
             TraeUpstream.chatStream(prepared, cur.accessToken, cur.uid, cur.region, { chunk ->
                 if (streaming) writeChunk(chunk)
                 else {
@@ -763,8 +768,10 @@ class LocalFakeServer(private val apiKey: String) {
                         pending.clear()
                     }
                 }
-            }, onQueue = { ahead -> onQueue?.invoke(model, ahead) },
+            }, onQueue = { ahead -> onQueue?.invoke(model, ahead, queueKey) },
                 onResult = { u, e -> usage = u; err = e })
+            // 本次流已结束（或即将换号重试）：从排队弹窗的合并列表里移除这条请求
+            onQueueEnd?.invoke(queueKey)
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {

@@ -27,9 +27,6 @@ object TraeUpstream {
     /** 日志 tag（任务书要求用 `TraeUpstream:*`；**只打模型名，绝不打 token**）。 */
     private const val TAG = "TraeUpstream"
 
-    /** 上游排队提示的间隔：首次立刻弹一条，之后每满 15 秒再弹一条最新名次（屏幕底部悬浮弹窗，不写进回复正文）。 */
-    internal const val QUEUE_NOTICE_INTERVAL_MS = 15_000L
-
     // host 随区域变化，统一从 TraeRegion 取（见该文件；国内版为已实测值）。
     //
     // ⚠️ **不要在长流程里反复读这些 getter**：`TraeRegion.current` 会被 UI 线程改写
@@ -818,7 +815,7 @@ object TraeUpstream {
 
         // 排队提示（2026-12-16 实测 Kuka-T 的原始流）：queue_begin → 带 position 的
         // request_wait_in_queue 每 3 秒重发一次（名次会变）→ 只有 progress_notice 心跳 → 正文一个字节都不发。
-        // 提示走 [onQueue] 回调（App 底部悬浮弹窗）：首次立刻，之后每满 15 秒一条最新名次；
+        // 每次名次变化都走 [onQueue] 回调（App 侧负责 20 秒节拍、多请求合并和屏幕底部弹窗）；
         // 回复正文保持干净，不写任何排队文字。
         run {
             val posEvents = (0..6).joinToString("") { i ->
@@ -831,13 +828,9 @@ object TraeUpstream {
             val chunks = ArrayList<String>()
             val notices = ArrayList<Int>()
             var err: String? = "未收尾"
-            // 假时钟：每来一个排队事件过 5 秒（7 个事件 = 0~35s）→ 首次立刻 + 15s + 30s，共 3 条
-            var t = 0L
-            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }, { notices.add(it) }) {
-                t += 5_000; t
-            }
-            check(notices == listOf(1973, 1970, 1967)) {
-                "自检失败：排队提示应首次立刻、之后每 15 秒一条且为最新名次（position-1），得到 $notices"
+            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }, { notices.add(it) })
+            check(notices == (1973 downTo 1967).toList()) {
+                "自检失败：每个排队事件都应以最新名次（position-1）回调 onQueue，得到 $notices"
             }
             check(chunks.none { it.contains("上游排队中") }) {
                 "自检失败：排队提示不该写进回复正文，得到 $chunks"
@@ -1099,8 +1092,8 @@ object TraeUpstream {
      *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
      *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
      *   （账号区域串号）。显式传参后这类竞态从根上不存在。
-     * @param onQueue 上游排队时回调（后台线程）：首次立刻 + 之后每满 15 秒一次，参数 = 最新名次对应的
-     *   前面还排着多少个请求（0 = 下一个就是你）。回复正文里不会写排队文字。
+     * @param onQueue 上游每发来一次排队名次（约每 3 秒）就回调一次（后台线程），参数 = 前面还排着多少
+     *   个请求（position-1，0 = 下一个就是你）。节拍/合并/弹窗由 App 侧统一处理，回复正文不写排队文字。
      */
     fun chatStream(
         prepared: JSONObject,
@@ -1195,7 +1188,6 @@ object TraeUpstream {
         out: (String) -> Unit,
         onResult: (JSONObject?, String?) -> Unit,
         onQueue: (Int) -> Unit = {},
-        nowMs: () -> Long = System::currentTimeMillis,
     ) {
         val id = "chatcmpl-${System.currentTimeMillis()}"
         var pendingUsage: JSONObject? = null
@@ -1205,9 +1197,6 @@ object TraeUpstream {
         var wrote = false
         /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
         var sawToolCall = false
-        /** 排队提示：首次立刻回调一次，之后每满 [QUEUE_NOTICE_INTERVAL_MS] 再回调一次最新名次（上游每 3 秒重发 position）。 */
-        var queueNoticed = false
-        var lastQueueNoticeAt = 0L
         val ev = SseState()
 
         fun settle(usage: JSONObject?, err: String?) {
@@ -1248,16 +1237,11 @@ object TraeUpstream {
                 // 排队（2026-12-16 实测 Kuka-T）：上游先发 queue_begin，再每 3 秒发一次带 position 的
                 // request_wait_in_queue（名次会变），之后只有 progress_notice 心跳、**正文一个字节都不发**。
                 // 不提示的话用户看到的就是"一直不返回"。position = 你的名次，前面还排着 position-1 个。
-                // 提示走 [onQueue] 回调（App 弹出屏幕底部悬浮弹窗），不写进回复正文：
-                // 首次立刻，之后每满 15 秒一次最新名次。
+                // 每次名次变化都回调 [onQueue]（App 侧负责 20 秒节拍、多请求合并、App 外底部弹窗），
+                // 不写进回复正文。
                 "request_wait_in_queue" -> if (v.queuePosition > 0L) {
                     val ahead = (v.queuePosition - 1).coerceAtLeast(0L)
-                    val now = nowMs()
-                    if (!queueNoticed || now - lastQueueNoticeAt >= QUEUE_NOTICE_INTERVAL_MS) {
-                        queueNoticed = true
-                        lastQueueNoticeAt = now
-                        onQueue(ahead.toInt())
-                    }
+                    onQueue(ahead.toInt())
                 }
                 "done" -> {
                     // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
