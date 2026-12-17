@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.66-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.67-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -79,6 +79,12 @@
   首次立即显示，之后全局最多每 20 秒一条、每条停留 2 秒，多请求合并成一条；App 在前台不弹，回复正文不写排队文字
 - **取消对话同步清理**（0.4.66）：客户端点停止/取消后，服务端同步取消上游请求、移除排队条目并释放连接位，
   「转发中」计数立即归零；不触发换号重试、不误记用量
+- **API Key 可刷新**（0.4.67）：概览页「本地 API Key」旁点「刷新」即换新 key，立即生效、不用重启服务；
+  旧 key 立刻失效（用旧 key 的客户端返回 401），账号、模型缓存与调用记录都不受影响
+- **用量字段归一**（0.4.67）：上游 `token_usage` 的缓存字段（`cache_read_input_tokens` 等）统一成
+  OpenAI 规范的 `prompt_tokens_details.cached_tokens`（同时给 DeepSeek 系读的 `prompt_cache_hit_tokens`），
+  不改 `prompt_tokens`/`completion_tokens`/`total_tokens`、不伪造数值；当前 CN 直连通道上游缓存恒为 0，
+  归一后仍如实显示 0%
 - **国际服登录入口关闭**（0.4.65）：账号页「复制国际服登录链接」按钮置灰不可点，只保留国服（trae.cn）登录；
   已有国际服账号数据保留，但国际服功能未开发（国内服回落 remote/v1 报错也不再误写“国际服”，0.4.61）
 - **后台隐藏**（0.4.62，默认关）：保活设置 →「后台与显示」可把 App 从最近任务列表移除，
@@ -97,7 +103,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （点开直接是当前最新公开发布，最新公开为 **v0.4.66**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （点开直接是当前最新公开发布，最新公开为 **v0.4.67**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App
    （0.4.65 起只保留国服登录入口，国际服登录按钮已置灰关闭）；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；
@@ -124,7 +130,12 @@
 - **[Sliverkiss/traework2api](https://github.com/Sliverkiss/traework2api)**（Go）——
   上游协议与业务逻辑的参考实现；
 - **[WorkBuddy2API-Android](https://github.com/jilin0105/WorkBuddy2API-Android)**——
-  UI 资源骨架（主题/色板结构/图标）的参考，MIT 许可。
+  UI 资源骨架（主题/色板结构/图标）的参考，MIT 许可；UI 自 0.2.0 全面重做后已不再参考
+  （保活最初于 0.1.0 按其方案实现，之后的调整均为自行实测）。
+
+### 贡献者
+
+- [@ZhangZuoqian](https://github.com/ZhangZuoqian) —— PR #4：本地 API Key 一键刷新、缓存字段归一（0.4.67）
 
 本项目其余代码以 **MIT** 发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 

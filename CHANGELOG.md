@@ -3,6 +3,32 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.67] - 2026-12-17
+`versionName` 0.4.66 → **0.4.67**、`versionCode` 70 → **71**。
+
+取自 PR #4（ZhangZuoqian）的两项，按审核意见做了小修；`session_id` 稳定化与固定 debug 签名未并入。
+
+1. **本地 API Key 一键刷新**（`Gateway.kt` / `LocalFakeServer.kt` / `MainActivity.kt`）：
+   概览页「本地 API Key」新增「刷新」按钮：确认后生成新 key → `commit()` 同步落盘并检查返回值
+   （写盘失败返回 null、界面提示「刷新失败，请重试」，不改运行中的网关）→ 热更新到正在运行的网关，
+   不重启服务；旧 key 对下一个请求立即失效（401），账号、模型缓存与调用记录不受影响。
+   `LocalFakeServer.apiKey` 由构造器的 `val` 改为 `@Volatile var` + `updateApiKey()`（空值忽略）；
+   `Gateway.rotateApiKey()` 与 `start()/stop()` 同为 `@Synchronized`；`MainActivity` 的 key 由
+   `by lazy` 改为每次现取（刷新后界面立刻显示新 key）。
+2. **缓存字段归一**（`TraeUpstream.kt` / `LocalFakeServer.kt`）：新增 `normalizeUsage()`，把上游
+   `token_usage` 的缓存字段（`cache_read_input_tokens` 等）搬到 OpenAI 规范的
+   `prompt_tokens_details.cached_tokens`（同时给 DeepSeek 系读的 `prompt_cache_hit_tokens`）；
+   只在流式 `writeChunk` 与非流式 `aggregateChunks` 出口搬运，不改 `prompt_tokens` /
+   `completion_tokens` / `total_tokens`（计费口径不变），上游没报就原样放过、不伪造字段。
+   审核小修：`cached_tokens` 以 `prompt_tokens` 封顶（防命中率 >100%）；嵌套字段为 null 时继续看
+   后面的字段；幂等（流式 + 非流式各归一一次结果不变）。`LocalFakeServer` 每次请求结束多打一行
+   上游原始 usage（仅 token 数，不含对话内容与凭证），便于排查缓存问题。
+3. **自检**：`TraeUpstream.selfCheck` 新增 6 条（归一、计费字段不动、幂等、不造字段、封顶、null 跳过）；
+   `LocalFakeServer.selfCheck` 新增 2 条（轮换生效、空值不覆盖）。
+4. **未并入的 PR 内容**：`session_id` 稳定化（PR 自己实测 CN 直连通道 `cache_creation_input_tokens`
+   与 `cache_read_input_tokens` 连续 9 轮恒为 0，上游不建缓存，改了无收益且改上游参数）；
+   固定 debug 签名（硬编码口令，与功能无关）；PR 里的 0.4.56 / versionCode 60 已被既有版本占用。
+
 ## [0.4.66] - 2026-12-17
 `versionName` 0.4.65 → **0.4.66**、`versionCode` 69 → **70**。
 

@@ -891,6 +891,43 @@ object TraeUpstream {
             check(plainNotices.isEmpty()) { "自检失败：普通流不该出现排队提示，得到 $plainNotices" }
         }
 
+        // 缓存字段归一：上游用 cache_read_input_tokens，客户端读 prompt_tokens_details.cached_tokens。
+        // 漏了这一步，客户端「缓存命中」恒为 0%。
+        run {
+            val raw = JSONObject()
+                .put("prompt_tokens", 1000).put("completion_tokens", 10)
+                .put("total_tokens", 1010).put("cache_read_input_tokens", 800)
+            val n = normalizeUsage(raw)
+            check(n.getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 800) {
+                "自检失败：缓存命中数没有归一到 prompt_tokens_details.cached_tokens"
+            }
+            check(n.getInt("prompt_cache_hit_tokens") == 800) { "自检失败：缺 DeepSeek 形状的 prompt_cache_hit_tokens" }
+            check(n.getInt("prompt_tokens") == 1000 && n.getInt("total_tokens") == 1010) {
+                "自检失败：归一缓存字段时不该改动 prompt_tokens/total_tokens（计费口径）"
+            }
+            check(normalizeUsage(n).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 800) {
+                "自检失败：归一必须幂等（流式 + 非流式会各调一次）"
+            }
+            // 上游没报缓存：不许伪造 0，也不许多塞字段
+            val plain = JSONObject().put("prompt_tokens", 7).put("completion_tokens", 1).put("total_tokens", 8)
+            val pn = normalizeUsage(plain)
+            check(!pn.has("prompt_tokens_details") && !pn.has("prompt_cache_hit_tokens")) {
+                "自检失败：上游没报缓存时不该凭空造出缓存字段"
+            }
+            // 异常口径：缓存数大于 prompt_tokens 时必须封顶（命中率不能超过 100%）
+            val over = JSONObject().put("prompt_tokens", 100).put("cache_read_input_tokens", 180)
+            check(normalizeUsage(over).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 100) {
+                "自检失败：cached_tokens 超过 prompt_tokens 时应封顶"
+            }
+            // 嵌套字段为 null 应视为"没报"，继续看后面的字段，而不是当成 0 命中
+            val nulled = JSONObject().put("prompt_tokens", 100)
+                .put("prompt_tokens_details", JSONObject().put("cached_tokens", JSONObject.NULL))
+                .put("cache_read_input_tokens", 30)
+            check(normalizeUsage(nulled).getJSONObject("prompt_tokens_details").getInt("cached_tokens") == 30) {
+                "自检失败：嵌套 cached_tokens 为 null 时应继续看后面的字段"
+            }
+        }
+
         // 设备身份派生必须与参考实现（trae-mate `device_map.rs` 的 Python 对标向量）**逐位一致**：
         // 派生错了设备身份就不独立，领取会被判"共用设备"→ 9074。改派生逻辑必先过这里。
         check(deviceIdFor("1234567890123456") == "413174708280782") { "自检失败：device_id 派生不符" }
@@ -1307,7 +1344,11 @@ object TraeUpstream {
                 .put("model", "")
                 .put("choices", JSONArray().put(choice))
             choice.put("delta", delta)
-            if (pendingUsage != null) { chunk.put("usage", pendingUsage); pendingUsage = null }
+            // 缓存字段归一：客户端按 OpenAI 命名读 cached_tokens，上游用的是自家命名，
+            // 不转换的话客户端「缓存命中」恒为 0%（见 normalizeUsage）。
+            // 先取到局部变量再判空：pendingUsage 在闭包里被改，直接判空过不了 smart cast。
+            val pu = pendingUsage
+            if (pu != null) { chunk.put("usage", normalizeUsage(pu)); pendingUsage = null }
             wrote = true
             out("data: ${chunk.toString()}\n\n")
         }
@@ -1358,6 +1399,54 @@ object TraeUpstream {
         endQueue()
         if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
     }
+
+    /**
+     * 把上游 token_usage 的缓存字段归一成 OpenAI 规范形状。
+     *
+     * 为什么要做：Trae 的 usage 用自家/Anthropic 命名（`cache_read_input_tokens`），
+     * 而客户端算「缓存命中」读的是 `usage.prompt_tokens_details.cached_tokens`
+     * （DeepSeek 系客户端还会读 `prompt_cache_hit_tokens`）。字段名对不上，
+     * 命中率就恒显示 0%。
+     *
+     * 纪律：**只搬运上游已有的数值**。上游没报缓存就原样返回，不伪造 0；
+     * `prompt_tokens` / `completion_tokens` / `total_tokens` 一律不动（计费口径不变）。
+     * 幂等：已经归一过的 usage 再调一次得到相同结果。
+     */
+    fun normalizeUsage(raw: JSONObject): JSONObject {
+        val cached = pickCached(raw) ?: return raw
+        val out = JSONObject(raw.toString())
+        // 若上游 prompt_tokens 不含缓存（Anthropic 口径），cached 可能大于 prompt_tokens；
+        // 客户端按 cached / prompt_tokens 算命中率，超过 100% 明显失真，因此以 prompt_tokens 封顶。
+        val prompt = out.optInt("prompt_tokens", -1)
+        val safe = if (prompt >= 0) cached.coerceIn(0, prompt) else cached.coerceAtLeast(0)
+        val details = out.optJSONObject("prompt_tokens_details") ?: JSONObject()
+        details.put("cached_tokens", safe)
+        out.put("prompt_tokens_details", details)
+        // 两套字段名同时给：OpenAI 系读嵌套，DeepSeek 系读 prompt_cache_hit_tokens。
+        if (!out.has("prompt_cache_hit_tokens")) out.put("prompt_cache_hit_tokens", safe)
+        if (!out.has("cache_read_input_tokens")) out.put("cache_read_input_tokens", safe)
+        return out
+    }
+
+    /** 按「已知上游命名 → 标准命名」的顺序取缓存命中数；全都取不到返回 null。null 字段不算有值。 */
+    private fun pickCached(u: JSONObject): Int? {
+        u.optJSONObject("prompt_tokens_details")?.let { d ->
+            if (!d.isNull("cached_tokens")) return d.optInt("cached_tokens", 0)
+            if (!d.isNull("cache_read_input_tokens")) return d.optInt("cache_read_input_tokens", 0)
+        }
+        u.optJSONObject("input_tokens_details")?.let { d ->
+            if (!d.isNull("cached_tokens")) return d.optInt("cached_tokens", 0)
+        }
+        for (k in CACHED_KEYS) {
+            if (u.has(k) && !u.isNull(k)) return u.optInt(k, 0)
+        }
+        return null
+    }
+
+    private val CACHED_KEYS = arrayOf(
+        "cached_tokens", "cache_read_input_tokens", "cache_read_tokens",
+        "prompt_cache_hit_tokens", "input_cache_read_tokens",
+    )
 
     private fun stripSoloTools(raw: Any): JSONArray? {
         val arr = when (raw) {
