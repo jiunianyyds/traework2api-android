@@ -158,7 +158,18 @@ class GatewayService : Service() {
         // ⚠️ 这行判断用 shouldRun 而不是已落盘的标记：闹钟 Intent 一旦投递出去，
         // cancelWatchdog 拦不住，所以这里必须前置校验用户意图（v0.4.8 踩过）。
         // 必须在数秒内 startForeground，否则系统按 ANR 处理并杀掉服务。
-        startForeground(NOTIFICATION_ID, notification(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        // ⚠️ 类型必须与 manifest 的 foregroundServiceType 一致，且**必须是 specialUse**：
+        // dataSync 在 Android 14+ 有每天 6 小时累计上限，到点系统停服务且不重启
+        // （见 AndroidManifest.xml 里 service 的注释）。
+        startForeground(
+            NOTIFICATION_ID, notification(),
+            if (Build.VERSION.SDK_INT >= 34) {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                // API 33 及以下没有 SPECIAL_USE 常量；传 0 表示沿用 manifest 声明。
+                0
+            }
+        )
         acquireWakeLock()
         // ⚠️ Gateway.start() 现在**不抛异常**，失败时返回 false（原因在 Gateway.lastStartError）。
         // 以前端口被占会从这一行抛出去 → 未捕获 → 进程崩溃 → "每次开 App 都闪退"。

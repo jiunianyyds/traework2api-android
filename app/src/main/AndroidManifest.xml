@@ -5,7 +5,7 @@
     <!-- 保活：前台服务 + 常驻通知（Android 8+ 唯一不会被随手回收的服务形态）。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+<!-- 不用 FOREGROUND_SERVICE_DATA_SYNC：服务类型已改为 specialUse（见下方 service 注释）。 -->
 <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Android 13+ 通知要运行时授权；被拒时服务仍能跑，但用户看不到"正在运行"。 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -68,10 +68,17 @@
         <receiver
             android:name=".CheckinReceiver"
             android:exported="false" />
+        <!-- 保活服务。stopWithTask=false：用户划掉最近任务时不随任务栈一起销毁。
+             ⚠️ 类型必须是 specialUse，**不能是 dataSync**：Android 14（API 34）起
+             dataSync 类前台服务有**每天 6 小时累计上限**，超时后系统调用
+             Service.onTimeout 并**直接停掉服务且不重启**。本网关要 7×24 常驻，
+             用 dataSync 的表现就是"跑了半天自己停了，而且再也不起来"。
+             specialUse 没有时长上限，语义也更准（用户自启的本地 API 网关，
+             既不是数据同步也不是媒体播放）。 -->
         <service
             android:name=".GatewayService"
             android:exported="false"
-            android:foregroundServiceType="dataSync"
+            android:foregroundServiceType="specialUse"
             android:stopWithTask="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
