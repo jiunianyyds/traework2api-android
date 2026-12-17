@@ -4018,6 +4018,11 @@ class MainActivity : Activity() {
      * 已经在跑（前台服务被系统重建、屏幕旋转重建 Activity 等）则直接跳过。
      */
     private fun autoStartServiceIfWanted() {
+        // 每次进 App 都续挂进程外唤醒闹钟（幂等）。放在早退**之前**：
+        // 服务已经活着时也要续挂，否则闹钟链断在"服务还活着但闹钟早触发完了"的状态。
+        if (!GatewayService.hasUserIntent(this) || GatewayService.shouldRun(this)) {
+            KeepAliveReceiver.schedule(this)
+        }
         if (GatewayService.running || Gateway.isRunning) return
         // 启动条件：用户表达过意图且希望运行（shouldRun=true），或从未表达过（全新安装，默认开）。
         // 唯一不启动的情形 = 用户**主动停止过**（shouldRun=false 且意图存在）。

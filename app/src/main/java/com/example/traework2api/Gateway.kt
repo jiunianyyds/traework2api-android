@@ -214,6 +214,7 @@ object Gateway {
         check(a.isNotBlank() && a.startsWith("sk-")) { "自检失败：本地 API Key 格式不对" }
         check(a == apiKey(ctx)) { "自检失败：本地 API Key 不稳定（每次取值都变会让所有客户端 401）" }
         QueuePopup.selfCheck()
+        KeepAliveReceiver.selfCheck()
         // 注意：这里**不要**顺手调 ModelsRepo.init() —— 它会装入磁盘缓存，
         // 而 MainActivity.onCreate 的 ModelsRepo.selfCheck() 断言"初始必须为空"，
         // 两个自检的先后顺序就成了隐性依赖。缓存装在 Gateway.start() 里（幂等）即可。

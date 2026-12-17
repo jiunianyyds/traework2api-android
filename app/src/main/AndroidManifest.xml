@@ -75,6 +75,16 @@
              用 dataSync 的表现就是"跑了半天自己停了，而且再也不起来"。
              specialUse 没有时长上限，语义也更准（用户自启的本地 API 网关，
              既不是数据同步也不是媒体播放）。 -->
+        <!-- 保活：进程外唤醒闹钟。**必须独立于 GatewayService**：服务内的看门狗用
+             PendingIntent.getService 挂在自己身上，进程被厂商 FastClear 杀掉时闹钟一起消失，
+             服务死了再没人叫它起来。这个 receiver 是独立组件，系统到点会拉起 App 进程投递广播。 -->
+        <receiver
+            android:name=".KeepAliveReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.example.traework2api.KEEPALIVE_TICK" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".GatewayService"
             android:exported="false"

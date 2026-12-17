@@ -179,6 +179,7 @@ class GatewayService : Service() {
             Log.e(TAG, "网关启动失败，服务收摊：${Gateway.lastStartError}")
             running = false
             cancelWatchdog()
+            KeepAliveReceiver.cancel(this)
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -190,6 +191,9 @@ class GatewayService : Service() {
         running = true
         // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
         scheduleWatchdog()
+        // 同时续挂**进程外**唤醒闹钟：服务内的看门狗挂在服务自己身上，
+        // 进程被厂商清理时它会一起消失（见 KeepAliveReceiver 的注释）。
+        KeepAliveReceiver.schedule(this)
         // 边缘悬浮签：网关运行期间常驻（持有可见 overlay 的进程是 PERCEPTIBLE，
         // cached-app freezer 不冻 —— vivo 息屏冻网的治本解）。没有权限时静默不显示。
         FloatingTag.show(this)
@@ -227,6 +231,22 @@ class GatewayService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
+    /**
+     * Android 14+ 的前台服务超时回调（`dataSync` 的 6 小时上限就会走到这里）。
+     *
+     * **绝不能在这里 `stopSelf()`** —— 那等于配合系统把网关关掉。
+     * 正确做法：记日志 + 续挂两层闹钟，让服务在下一轮被拉回来。
+     * 用户意图（`should_run`）保持不动 —— 是系统掐的，不是用户要停。
+     *
+     * 注：只覆写 API 34 就存在的单参版本。双参 `onTimeout(int,int)` 是 API 35 才加的，
+     * `minSdk 24` 下写 `override` 会编译失败（看不到父类方法），故刻意不声明。
+     */
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "前台服务超时回调（startId=$startId）—— 不主动停止，交给闹钟兜底")
+        scheduleWatchdog()
+        KeepAliveReceiver.schedule(this)
+    }
+
     override fun onDestroy() {
         Gateway.stop()
         // 刻意不 hide：用户要求「服务未运行时红点仍在」，红点本身就是"已停止"的可见提示。
@@ -241,6 +261,8 @@ class GatewayService : Service() {
         markShouldRun(applicationContext, false)
         // 必须撤掉看门狗，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
         cancelWatchdog()
+        // 进程外闹钟同理要撤，否则它会在 15 分钟后把服务拉回来。
+        KeepAliveReceiver.cancel(this)
         Gateway.stop()
         FloatingTag.setRunning(false)
         releaseWakeLock()
