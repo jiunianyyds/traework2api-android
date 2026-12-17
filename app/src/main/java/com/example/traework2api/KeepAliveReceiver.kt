@@ -12,12 +12,14 @@ import android.util.Log
 /**
  * 进程外唤醒闹钟 —— 服务被厂商清理后能**自己回来**的那一层。
  *
- * ## 为什么不能挂在服务上
+ * ## 为什么要有独立 receiver
  *
- * [GatewayService] 内的看门狗用 `PendingIntent.getService(…, GatewayService::class)` 挂闹钟，
- * 也就是**闹钟的接收方就是服务自己**。一加 ColorOS / OPPO 的 `FastClear`、小米的省电策略
- * 直接 `am_kill` 掉整个进程时，**服务连同它挂的闹钟一起消失**：
- * 服务死了，闹钟也没了，再没有任何东西会把它叫回来。
+ * AlarmManager 的闹钟由 system_server 持有，不会随 App 进程死亡而消失（原生/模拟器实测
+ * `kill -9` 后闹钟仍在，且 `START_STICKY` 会让系统重建服务）。但厂商清理（如 ColorOS 的
+ * `FastClear`）可能同时取消闹钟、并让服务不再被重建，此时进程死了就再没有东西把它叫回来。
+ * 把闹钟的接收方做成独立的 [KeepAliveReceiver]（而不是 [GatewayService] 自己），
+ * 系统到点仍会拉起 App 进程投递这条广播，由它来重新启动前台服务。
+ *
  * 真机实测日志（2026-12-14，一加 PLR110 / Android 17）：
  *
  * ```
@@ -25,21 +27,20 @@ import android.util.Log
  * am_proc_died: [0,17691,com.example.traework2api,200,4]
  * ```
  *
- * 之后进程再没起来过 —— 因为唯一能叫它的闹钟跟着一起死了。
- *
- * 本 receiver 是**独立组件**，不随服务进程存活：进程被杀后系统仍会在到点时拉起 App
- * 进程投递这条广播。这才是能真正"自救"的一层。
- *
  * ## 与看门狗的关系
  *
- * **并联，不是替代**。服务活着时看门狗够用（它还能刷新通知等）；
- * 服务死了只有这里能救。两者周期都是 15 分钟、独立计时，
- * 实际最坏等待不会翻倍。
+ * **并联，不是替代**。两者周期都是 15 分钟、独立计时（request code 不同），互不覆盖。
  *
  * ## 只在"用户希望它跑"时才拉起
  *
  * 每次触发先查 [GatewayService.shouldRun]：用户手动停止过就什么都不做，
  * 否则会出现"我都关了它怎么又自己开了"。
+ *
+ * ## 后台启动被拦时
+ *
+ * Android 12+ 从后台启动前台服务受限制（没有豁免时抛 `ForegroundServiceStartNotAllowedException`）。
+ * 被拦时只记日志（含异常类名与 message），下一轮 15 分钟后再试 —— 不做短间隔重试：
+ * 被拦说明当时没有豁免，几秒后重试同样会被拦，只会变成耗电的唤醒风暴（MuMu 实测连续被拒）。
  */
 class KeepAliveReceiver : BroadcastReceiver() {
 
@@ -146,27 +147,20 @@ class KeepAliveReceiver : BroadcastReceiver() {
         }
 
         Log.i(TAG, "唤醒闹钟触发，网关不在运行 → 拉起")
-        val restart = Intent(app, GatewayService::class.java)
-        val ok = runCatching {
+        // 带 ACTION_KEEPALIVE：onStartCommand 对带 action 的闹钟唤醒会先校验 shouldRun，
+        // 防止"用户刚点停止、在途闹钟又把服务拉回来"。
+        val restart = Intent(app, GatewayService::class.java).setAction(GatewayService.ACTION_KEEPALIVE)
+        val err = runCatching {
             if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(restart)
             else app.startService(restart)
-        }.isSuccess
-
-        if (!ok) {
-            // Android 12+ 的后台前台服务启动限制可能拦住它。"启动配额"按时间窗恢复，
-            // 所以缩短重试间隔（5 秒后再试），而不是等满 15 分钟。
-            Log.w(TAG, "拉起被拦，5 秒后重试")
-            runCatching {
-                val am = app.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                am.setExactAndAllowWhileIdle(
-                    AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                    SystemClock.elapsedRealtime() + 5_000L,
-                    pendingIntent(app)
-                )
-            }
-            return
+        }.exceptionOrNull()
+        if (err != null) {
+            // Android 12+ 的后台前台服务启动限制（如 ForegroundServiceStartNotAllowedException）。
+            // 被拦说明当时没有可用豁免，短间隔重试也会被拒（实测连续 5 次全被拒、成 5 秒死循环），
+            // 所以只记原因，下一轮 15 分钟后再试。schedule() 自带 canExact 判断与降级，不会断链。
+            Log.w(TAG, "拉起被拦，下一轮再试：${err.javaClass.simpleName}: ${err.message}")
         }
-        // 正常路径：续挂下一轮，保证闹钟链不断。
+        // 无论成功失败都续挂下一轮，保证闹钟链不断。
         schedule(app)
     }
 }

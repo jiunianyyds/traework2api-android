@@ -3,6 +3,36 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.68] - 2026-12-17
+`versionName` 0.4.67 → **0.4.68**、`versionCode` 71 → **72**。
+
+取自 PR #5（xieani090612）的两项，原始提交保留在历史中；按审核意见做了修改。
+
+1. **前台服务类型 `dataSync` → `specialUse`**（`AndroidManifest.xml` / `GatewayService.kt`）：
+   删掉 `FOREGROUND_SERVICE_DATA_SYNC` 权限，`startForeground` 在 API 34+ 传
+   `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`（更低版本传 0 沿用 manifest）。Android 15（API 35、
+   targetSdk 35+）起 `dataSync` 前台服务有每天 6 小时累计上限，到点系统调 `onTimeout(int,int)`
+   并要求几秒内 `stopSelf()`，否则抛 `RemoteServiceException`；网关要 7×24 常驻，改用无时长上限的 `specialUse`。
+2. **进程外保活闹钟 `KeepAliveReceiver`**（`KeepAliveReceiver.kt` / `GatewayService.kt` / `MainActivity.kt`）：
+   独立 BroadcastReceiver + AlarmManager 广播闹钟（15 分钟，request code 8802，与看门狗 8789 分开），
+   服务启动与进入 App 时续挂，用户手动停止时撤销；触发时先查 `shouldRun`，拉起服务的 Intent 带
+   `ACTION_KEEPALIVE`，`onStartCommand` 对任何带 action 的闹钟唤醒都先校验用户意图，防"关了又自己开"。
+3. **审核修改**：
+   - 删除 5 秒重试分支：后台拉起被拦时只记日志（含异常类名与 message），下一轮 15 分钟再试
+     （复用 `schedule()` 的 canExact 判断与降级）。实测被拦后 5 秒重试会连续被拒、成死循环，
+     且异常被 `runCatching` 吞掉查不到原因；
+   - 删除单参 `onTimeout(startId)` 覆写与"绝不 stopSelf"注释：Android 15+ 调的是双参
+     `onTimeout(int,int)`（AOSP 默认空实现），单参不会被调用；官方要求超时后几秒内 stopSelf，
+     不停止会抛 Fatal Exception。specialUse 本身无超时，不需要该回调；
+   - 修正注释：6 小时上限是 Android 15 起（targetSdk 35+）不是 Android 14；AlarmManager 闹钟由
+     system_server 持有、不随进程消失，KeepAliveReceiver 定位为厂商清理场景的额外兜底；
+   - `onStartCommand` 拒绝闹钟唤醒的分支改为先 `startForeground` 再撤通知并 `stopSelf()`：
+     保活闹钟以 `startForegroundService` 拉起时，只 `stopSelf()` 不调 `startForeground` 仍会触发
+     `ForegroundServiceDidNotStartInTimeException` 崩溃（模拟器实测）；启动路径的类型判断抽成 `startForegroundCompat()`。
+4. **自检**：`Gateway.selfCheck` 调 `KeepAliveReceiver.selfCheck()`（request code 不撞号、周期 ≥ 9 分钟、ACTION 与 manifest 一致）。
+5. **验证**：模拟器 Android 12 / API 32（MuMu）：specialUse 低版本兼容、两条闹钟调度、进程死后
+   广播拉起、真实闹钟到点恢复、用户停止撤销闹钟与守卫、后台启动被拒时不再 5 秒循环（下一轮 15 分钟）。
+
 ## [0.4.67] - 2026-12-17
 `versionName` 0.4.66 → **0.4.67**、`versionCode` 70 → **71**。
 

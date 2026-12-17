@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.67-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.68-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -79,6 +79,9 @@
   首次立即显示，之后全局最多每 20 秒一条、每条停留 2 秒，多请求合并成一条；App 在前台不弹，回复正文不写排队文字
 - **取消对话同步清理**（0.4.66）：客户端点停止/取消后，服务端同步取消上游请求、移除排队条目并释放连接位，
   「转发中」计数立即归零；不触发换号重试、不误记用量
+- **保活增强**（0.4.68）：前台服务类型改为 `specialUse`（避开 Android 15+ 对 `dataSync` 的
+  每天 6 小时累计上限）；新增**进程外保活闹钟**（独立广播接收器，15 分钟一轮，被厂商清理后
+  仍会到点拉起服务；用户手动停止即撤销，不会“关了又自己开”）
 - **API Key 可刷新**（0.4.67）：概览页「本地 API Key」旁点「刷新」即换新 key，立即生效、不用重启服务；
   旧 key 立刻失效（用旧 key 的客户端返回 401），账号、模型缓存与调用记录都不受影响
 - **用量字段归一**（0.4.67）：上游 `token_usage` 的缓存字段（`cache_read_input_tokens` 等）统一成
@@ -91,7 +94,7 @@
   网关、通知栏和定时签到照常在后台运行
 - **自绘开关**（0.4.64）：Material 3 风格手写开关（46×26dp 轨道、无对勾白圆钮），180ms 滑动动画、
   按下横向拉伸；所有开关都在动画结束后再重绘页面（0.4.65 修复动画被提前重绘打断）
-- **保活**：前台服务 + 常驻通知 + 唤醒锁 + 看门狗闹钟 + 划掉任务自动拉回 +
+- **保活**：前台服务 + 常驻通知 + 唤醒锁 + 看门狗闹钟 + 进程外保活闹钟 + 划掉任务自动拉回 +
   **边缘悬浮球状态指示**（绿=空闲 / 蓝=转发中 / 红=已停止，进程在就在）；有保活体检面板
 - **界面动效**（0.4.42）：页面入场 6dp/200ms、底栏指示器平滑滑动、按压 0.98、弹窗进出、
   展开折叠过渡；尊重系统"移除动画"设置
@@ -103,7 +106,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （点开直接是当前最新公开发布，最新公开为 **v0.4.67**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （点开直接是当前最新公开发布，最新公开为 **v0.4.68**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App
    （0.4.65 起只保留国服登录入口，国际服登录按钮已置灰关闭）；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；
@@ -136,6 +139,7 @@
 ### 贡献者
 
 - [@ZhangZuoqian](https://github.com/ZhangZuoqian) —— PR #4：本地 API Key 一键刷新、缓存字段归一（0.4.67）
+- [@xieani090612](https://github.com/xieani090612) —— PR #5：前台服务类型 specialUse、进程外保活闹钟（0.4.68）
 
 本项目其余代码以 **MIT** 发布，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
 

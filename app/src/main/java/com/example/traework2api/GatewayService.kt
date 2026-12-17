@@ -36,6 +36,8 @@ import android.util.Log
  *     把进程叫醒。用 15 分钟间隔：更密会被 ColorOS 判定异常唤醒而拦截，反而更不可靠
  *  7. `should_run` **持久化用户意图** —— 区分"用户主动关了"和"被系统杀了"，
  *     否则会出现"我都关了它怎么又自己开了"
+ *  8. **进程外 KeepAliveReceiver 广播闹钟**（15 分钟，独立 request code）—— 厂商清理可能
+ *     取消闹钟或不重建服务，这一层独立于服务进程，到点仍会拉起 App 投递广播（见 [KeepAliveReceiver]）
  *
  * 另有**界面侧**的两项（不在本文件）：电池优化白名单引导、保活状态自检面板。
  * 电池优化白名单是厂商白名单机制的正门，比前面所有技术手段都管用。
@@ -59,6 +61,8 @@ class GatewayService : Service() {
         const val ACTION_STOP = "com.example.traework2api.STOP"
         /** 看门狗闹钟动作：被它唤醒时只需确认前台服务与唤醒锁仍在。 */
         const val ACTION_WATCHDOG = "com.example.traework2api.WATCHDOG"
+        /** 保活闹钟（[KeepAliveReceiver]）拉起服务时带的 action，用于 onStartCommand 校验用户意图。 */
+        const val ACTION_KEEPALIVE = "com.example.traework2api.KEEPALIVE"
 
         /**
          * 看门狗轮询间隔 15 分钟。**别调小**：更频繁会被 ColorOS 判定为异常唤醒而拦截，
@@ -144,32 +148,31 @@ class GatewayService : Service() {
             // 用户主动停止 → 不允许系统再拉起来（否则会"关了又自己开"）。
             return START_NOT_STICKY
         }
-        // 看门狗/兜底闹钟唤醒时，用户可能已经主动停止（cancelWatchdog 只能取消**还没发**的
-        // 闹钟，已经离开 AlarmManager 在投递路上的 Intent 拦不住）—— 此时必须拒绝重启，
-        // 否则 onStartCommand 末尾的 markShouldRun(true) 会把用户刚写入的 should_run=false
-        // 又翻回 true，出现"手动停止后重开 App 服务自己又开了"。
-        if (intent?.action == ACTION_WATCHDOG && !shouldRun(applicationContext)) {
-            Log.i(TAG, "看门狗唤醒，但用户已停止服务 → 不拉起")
+        // 看门狗/保活闹钟唤醒时，用户可能已经主动停止（cancelWatchdog / KeepAliveReceiver.cancel
+        // 只能取消**还没发**的闹钟，已经离开 AlarmManager 在投递路上的 Intent 拦不住）—— 此时必须
+        // 拒绝重启，否则 onStartCommand 末尾的 markShouldRun(true) 会把用户刚写入的
+        // should_run=false 又翻回 true，出现"手动停止后服务自己又开了"。
+        // 用户从界面点启动的 Intent 不带 action，不在此列。
+        if (intent?.action != null && !shouldRun(applicationContext)) {
+            Log.i(TAG, "闹钟唤醒（${intent.action}），但用户已停止服务 → 不拉起")
             cancelWatchdog()
+            KeepAliveReceiver.cancel(this)
+            // 保活闹钟用 startForegroundService 拉起时，必须先 startForeground 再停：
+            // 只 stopSelf 不调 startForeground，系统仍会抛 ForegroundServiceDidNotStartInTimeException
+            // （MuMu 实测进程直接崩溃）。普通 startService 唤醒时多走这一步也无害。
+            startForegroundCompat()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
             return START_NOT_STICKY
         }
-        // 只要服务被启动（用户点按 / 看门狗兜底 / 划掉后拉回），就记为"用户希望它运行"——
+        // 只要服务被启动（用户点按 / 闹钟兜底 / 划掉后拉回），就记为"用户希望它运行"——
         // 但**只在启动成功后**才落（见下面 markShouldRun 的位置）。
-        // ⚠️ 这行判断用 shouldRun 而不是已落盘的标记：闹钟 Intent 一旦投递出去，
-        // cancelWatchdog 拦不住，所以这里必须前置校验用户意图（v0.4.8 踩过）。
         // 必须在数秒内 startForeground，否则系统按 ANR 处理并杀掉服务。
         // ⚠️ 类型必须与 manifest 的 foregroundServiceType 一致，且**必须是 specialUse**：
-        // dataSync 在 Android 14+ 有每天 6 小时累计上限，到点系统停服务且不重启
-        // （见 AndroidManifest.xml 里 service 的注释）。
-        startForeground(
-            NOTIFICATION_ID, notification(),
-            if (Build.VERSION.SDK_INT >= 34) {
-                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-            } else {
-                // API 33 及以下没有 SPECIAL_USE 常量；传 0 表示沿用 manifest 声明。
-                0
-            }
-        )
+        // Android 15（API 35，targetSdk 35+）起 dataSync 有每天 6 小时累计上限，到点系统调
+        // onTimeout(int,int) 并要求几秒内 stopSelf，否则抛 RemoteServiceException；
+        // specialUse 没有时长限制（见 AndroidManifest.xml 里 service 的注释）。
+        startForegroundCompat()
         acquireWakeLock()
         // ⚠️ Gateway.start() 现在**不抛异常**，失败时返回 false（原因在 Gateway.lastStartError）。
         // 以前端口被占会从这一行抛出去 → 未捕获 → 进程崩溃 → "每次开 App 都闪退"。
@@ -191,8 +194,8 @@ class GatewayService : Service() {
         running = true
         // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
         scheduleWatchdog()
-        // 同时续挂**进程外**唤醒闹钟：服务内的看门狗挂在服务自己身上，
-        // 进程被厂商清理时它会一起消失（见 KeepAliveReceiver 的注释）。
+        // 同时续挂**进程外**唤醒闹钟（独立 BroadcastReceiver），作为厂商清理场景的额外兜底
+        // （见 KeepAliveReceiver 的注释）。
         KeepAliveReceiver.schedule(this)
         // 边缘悬浮签：网关运行期间常驻（持有可见 overlay 的进程是 PERCEPTIBLE，
         // cached-app freezer 不冻 —— vivo 息屏冻网的治本解）。没有权限时静默不显示。
@@ -231,20 +234,16 @@ class GatewayService : Service() {
         super.onTaskRemoved(rootIntent)
     }
 
-    /**
-     * Android 14+ 的前台服务超时回调（`dataSync` 的 6 小时上限就会走到这里）。
-     *
-     * **绝不能在这里 `stopSelf()`** —— 那等于配合系统把网关关掉。
-     * 正确做法：记日志 + 续挂两层闹钟，让服务在下一轮被拉回来。
-     * 用户意图（`should_run`）保持不动 —— 是系统掐的，不是用户要停。
-     *
-     * 注：只覆写 API 34 就存在的单参版本。双参 `onTimeout(int,int)` 是 API 35 才加的，
-     * `minSdk 24` 下写 `override` 会编译失败（看不到父类方法），故刻意不声明。
-     */
-    override fun onTimeout(startId: Int) {
-        Log.w(TAG, "前台服务超时回调（startId=$startId）—— 不主动停止，交给闹钟兜底")
-        scheduleWatchdog()
-        KeepAliveReceiver.schedule(this)
+    private fun startForegroundCompat() {
+        startForeground(
+            NOTIFICATION_ID, notification(),
+            if (Build.VERSION.SDK_INT >= 34) {
+                android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                // API 33 及以下没有 SPECIAL_USE 常量；传 0 表示沿用 manifest 声明。
+                0
+            }
+        )
     }
 
     override fun onDestroy() {
