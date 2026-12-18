@@ -3,6 +3,27 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.69] - 2026-12-18
+`versionName` 0.4.68 → **0.4.69**、`versionCode` 72 → **73**。
+
+修复 CN `remote/v1` 建会话 409 / 991210（`TraeIntlUpstream.kt`）：
+
+1. **query 超过 20000 字符硬上限 → 409/991210**：上游 remote/v1 对 `initial_message.query`
+   的 content 限制为 20000 个 Unicode 字符，超 1 个字符就回 `409 / 991210 operation_in_progress`，
+   且这次被拒的 POST 已在上游落库一个 `status=1` 僵尸会话（客户端拿不到 id，无法清理），
+   累积后占满账号并发额度。CN 把全量 messages 拍平进 query，长会话必中；旧直连 4011 回落时
+   也会重现，所以 DeepSeek / minimax 都会报「国内服 remote/v1建会话失败 http 409」。
+   参考 GitHub `techysy/10router#212` 的定位与修复（2026-12-12）。
+2. **`capQuery()`**：发送前把 query content 按 UTF-16 长度压到 19800 字符以内（比上游码点口径
+   更保守），保留头部（system 指令/原始任务）与尾部（最近对话/当前问题，55%），中段插入裁剪说明，
+   避免切坏 emoji 代理对；触发裁剪时打 `TraeIntlUpstream` 日志（只记字符数，不记正文）。
+3. **`createSession()` 按账号（host + uid）串行化**：并发 POST 会撞账号级互斥 409/991210；
+   串行后由上游原有的并发上限 2 管理（超出的 991502 在建会话前拒绝，不产生僵尸）。
+4. **409/429 不再摘 tools 重试**：`retryWithoutTools()` 对 409/429 或 991210/991502 直接返回，
+   避免一次失败再撞一次上游、平添僵尸会话；报错文案追加中文原因提示。
+5. **自检**：`TraeIntlUpstream.selfCheck` 新增 capQuery（边界/头尾/emoji 代理对）与
+   retryWithoutTools 用例。
+
 ## [0.4.68] - 2026-12-17
 `versionName` 0.4.67 → **0.4.68**、`versionCode` 71 → **72**。
 

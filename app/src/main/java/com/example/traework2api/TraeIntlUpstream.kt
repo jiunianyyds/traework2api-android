@@ -245,11 +245,18 @@ object TraeIntlUpstream {
         cancel: CancelSignal? = null,
     ) {
         if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-        val userText = if (cfg.embedHistory) conversationText(prepared) else promptOf(prepared)
-        if (userText.isBlank()) {
+        val rawUserText = if (cfg.embedHistory) conversationText(prepared) else promptOf(prepared)
+        if (rawUserText.isBlank()) {
             out(TraeUpstream.errorFrame("请求里没有 user 消息内容", "invalid_request_error"))
             onResult(null, "intl:empty_user_message")
             return
+        }
+        // 上游 remote/v1 对 query 的 content 有 20000 字符硬上限：超 1 个字符就回 409/991210，
+        // 且在上游留下一个 status=1 僵尸会话（客户端拿不到 id，无法清理）。发送前先裁剪。
+        val userText = capQuery(rawUserText)
+        if (userText.length != rawUserText.length) {
+            android.util.Log.w(TAG, "${cfg.label} query 超出 $QUERY_MAX_CHARS 字符上限，" +
+                "${rawUserText.length} -> ${userText.length}（保留头尾，省略中段）")
         }
         val model = prepared.optString("model", "").trim()
         val key = sessionKey(prepared, cfg)
@@ -260,7 +267,7 @@ object TraeIntlUpstream {
         val ts = toolSetting(prepared)
         val created: CreateResult
         try {
-            created = createSession(body, ts, traeToken, cfg, cancel)
+            created = createSession(body, ts, traeToken, uid, cfg, cancel)
         } catch (e: Exception) {
             if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
             out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
@@ -270,7 +277,12 @@ object TraeIntlUpstream {
         if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         if (created.messageId == NO_SESSION) {
             android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
-            out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}", "intl_create_${created.sessionId}"))
+            val hint = when {
+                created.errorBody.contains("991210") -> "（991210：上下文超过 20000 字符上限或账号并发冲突）"
+                created.errorBody.contains("991502") -> "（991502：账号并发会话已满）"
+                else -> ""
+            }
+            out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}$hint", "intl_create_${created.sessionId}"))
             onResult(null, "intl_create:${created.sessionId}")
             return
         }
@@ -348,18 +360,59 @@ object TraeIntlUpstream {
     /**
      * 建会话。成功返回 `(sid, mid)`；失败返回 `(HTTP码字符串, NO_SESSION, 响应体)`。
      * `toolSetting` 是未实测的尽力字段：带了它被拒 → 摘掉重试一次（保证聊天本身不受影响）。
+     *
+     * 同一账号的建会话 POST 串行执行：并发 POST 会撞上游的账号级互斥
+     * （409/991210 operation_in_progress），且被拒的那次仍会在上游留下 status=1 僵尸会话。
      */
     private fun createSession(
         body: String,
         toolSetting: String?,
         token: String,
+        uid: String,
         cfg: Cfg,
         cancel: CancelSignal?,
     ): CreateResult {
-        val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg, cancel)
-        return if (first.messageId != NO_SESSION || toolSetting == null || cancel?.isCancelled == true) first
-               else tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg, cancel)
+        val lock = createLocks.computeIfAbsent("${cfg.host}\u0000$uid") { Any() }
+        synchronized(lock) {
+            val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg, cancel)
+            if (first.messageId != NO_SESSION || toolSetting == null || cancel?.isCancelled == true) return first
+            if (!retryWithoutTools(first.sessionId, first.errorBody)) return first
+            return tryCreate("${cfg.host}$EP_SESSIONS", token, body, null, cfg, cancel)
+        }
     }
+
+    /** 按账号串行化建会话用的锁表（key = host + uid，不含 token）。 */
+    private val createLocks = ConcurrentHashMap<String, Any>()
+
+    /**
+     * 带 tools 建会话失败后，是否值得摘掉 tools 再试一次。
+     * 409/429（991210 超限/并发冲突、991502 并发上限）是确定性拒绝：重试不会成功，
+     * 反而会再撞一次上游、甚至再留一个僵尸会话，所以直接返回。
+     */
+    internal fun retryWithoutTools(status: String, errorBody: String): Boolean {
+        if (status == "409" || status == "429") return false
+        if (errorBody.contains("991210") || errorBody.contains("991502")) return false
+        return true
+    }
+
+    /**
+     * 把 query 的 content 压到上游 20000 字符硬上限以内（按 UTF-16 长度 19800 截断，
+     * 比上游的 Unicode 码点口径更保守）。保留头部（system 指令 / 原始任务）与
+     * 尾部（最近对话 / 当前问题），中段省略并插入说明，避免切坏代理对。
+     */
+    internal fun capQuery(text: String): String {
+        if (text.length <= QUERY_MAX_CHARS) return text
+        val budget = QUERY_MAX_CHARS - QUERY_TRIM_NOTE.length
+        val tailLen = (budget * 0.55).toInt()
+        var headEnd = budget - tailLen
+        if (headEnd > 0 && Character.isHighSurrogate(text[headEnd - 1])) headEnd--
+        var tailStart = text.length - tailLen
+        if (tailStart < text.length && Character.isLowSurrogate(text[tailStart])) tailStart++
+        return text.substring(0, headEnd) + QUERY_TRIM_NOTE + text.substring(tailStart)
+    }
+
+    private const val QUERY_MAX_CHARS = 19800
+    private const val QUERY_TRIM_NOTE = "\n\n[... 对话中段已省略：内容超过 Trae 上游 20000 字符上限 ...]\n\n"
 
     private fun tryCreate(
         url: String,
@@ -752,5 +805,38 @@ object TraeIntlUpstream {
         var lateUsage: JSONObject? = null
         streamEvents(okio.Buffer().writeUtf8(late), { }, { u, _ -> lateUsage = u })
         check(lateUsage?.optInt("total_tokens", 0) == 7) { "自检失败：usage 迟到时应继续读完并兜底上报" }
+
+        // ---- query 20000 字符硬上限（超限上游回 409/991210 并留僵尸会话）----
+        check(capQuery("你好") == "你好") { "自检失败：未超限的 query 不应改动" }
+        val exactlyMax = "甲".repeat(QUERY_MAX_CHARS)
+        check(capQuery(exactlyMax) == exactlyMax) { "自检失败：恰好 $QUERY_MAX_CHARS 字符不应裁剪" }
+        val tooLong = "头".repeat(1000) + "中".repeat(20000) + "尾".repeat(1000) + "最后的问题"
+        val capped = capQuery(tooLong)
+        check(capped.length <= QUERY_MAX_CHARS) { "自检失败：capQuery 后长度仍超过上限: ${capped.length}" }
+        check(capped.startsWith("头头") && capped.endsWith("最后的问题")) { "自检失败：capQuery 应保留头尾" }
+        check(capped.contains(QUERY_TRIM_NOTE)) { "自检失败：capQuery 应插入裁剪说明" }
+        val emoji = "😀".repeat(QUERY_MAX_CHARS)
+        val cappedEmoji = capQuery(emoji)
+        check(cappedEmoji.length <= QUERY_MAX_CHARS) { "自检失败：emoji 裁剪后超限" }
+        // 全串必须成对出现代理项（不能切坏 emoji）
+        var i = 0
+        var lone = false
+        while (i < cappedEmoji.length) {
+            val c = cappedEmoji[i]
+            if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= cappedEmoji.length || !Character.isLowSurrogate(cappedEmoji[i + 1])) { lone = true; break }
+                i += 2
+            } else if (Character.isLowSurrogate(c)) { lone = true; break }
+            else i++
+        }
+        check(!lone) { "自检失败：capQuery 切坏了代理对" }
+        // 409/429 是确定性拒绝，不能摘 tools 再撞一次
+        check(!retryWithoutTools("409", """{"code":991210,"message":"operation_in_progress"}""")) {
+            "自检失败：409/991210 不应再重试"
+        }
+        check(!retryWithoutTools("429", """{"code":991502,"error":{"reason":"solo_agent_parallel_limit"}}""")) {
+            "自检失败：429/991502 不应再重试"
+        }
+        check(retryWithoutTools("400", "invalid tool_plus_setting")) { "自检失败：工具字段错误应允许摘掉重试" }
     }
 }
