@@ -7,6 +7,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /**
@@ -87,6 +88,13 @@ object TraeIntlUpstream {
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(180, TimeUnit.SECONDS)   // 事件流是长连接，读超时必须够长
+        .build()
+
+    /** 失败/取消后清理会话用的短超时客户端：不能被 DELETE 拖住而长期占着并发名额。 */
+    private val cleanupClient = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
         .build()
 
     /** web 端通用请求头（各步共用；区域差异见 [Cfg]）。 */
@@ -262,88 +270,212 @@ object TraeIntlUpstream {
         val key = sessionKey(prepared, cfg)
         val reuse = sessions[key]      // 命中的话：续聊同一个会话，历史才接得上
 
-        // ---------- ① 建会话（带 tools 失败就摘掉重试一次，工具字段是尽力而为） ----------
-        val body = createBody(userText, model, uid, reuse ?: "", cfg)
-        val ts = toolSetting(prepared)
-        val created: CreateResult
-        try {
-            created = createSession(body, ts, traeToken, uid, cfg, cancel)
-        } catch (e: Exception) {
-            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
-            onResult(null, "intl_create:exception")
-            return
-        }
-        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-        if (created.messageId == NO_SESSION) {
-            android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
-            val hint = when {
-                created.errorBody.contains("991210") -> "（991210：上下文超过 20000 字符上限或账号并发冲突）"
-                created.errorBody.contains("991502") -> "（991502：账号并发会话已满）"
-                else -> ""
-            }
-            out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}$hint", "intl_create_${created.sessionId}"))
-            onResult(null, "intl_create:${created.sessionId}")
-            return
-        }
-        val sid = created.sessionId
-        val mid = created.messageId
-        if (sid.isBlank()) {
-            out(TraeUpstream.errorFrame("${cfg.label}建会话未返回 chat_session_id", "intl_create_no_session"))
-            onResult(null, "intl_create:no_session")
-            return
-        }
-        rememberSession(key, sid)
-
-        // ---------- ② commit（少了它模型不会生成） ----------
-        try {
-            val cb = JSONObject().put("title", userText.take(80)).toString()
-            val commitCall = client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg))
-            cancel?.register(commitCall)
-            try {
-                commitCall.execute().use { r ->
-                    if (!r.isSuccessful) {
-                        val t = r.body?.string().orEmpty()
-                        out(TraeUpstream.errorFrame("${cfg.label} commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
-                        onResult(null, "intl_commit:${r.code}")
-                        return
-                    }
+        // 按账号限制 remote/v1 并发会话数（上游 solo_agent_parallel_limit 实测 Free=2）。
+        // 名额从建会话占到整个流结束（含失败清理）；多出来的请求最多等 60s，
+        // 期间客户端断开可及时取消等待，不会再直接撞 991502。
+        val gate = queueGates.computeIfAbsent(accountKey(cfg, uid)) { Semaphore(QUEUE_LIMIT, true) }
+        val queueDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(QUEUE_WAIT_MS)
+        val queueStart = System.nanoTime()
+        var acquired = gate.tryAcquire()
+        if (!acquired) {
+            android.util.Log.i(TAG, "${cfg.label} 账号并发已满（上限 $QUEUE_LIMIT），开始排队（最多 ${QUEUE_WAIT_MS / 1000}s）")
+            when (acquireQueueSlot(gate, cancel, queueDeadline)) {
+                AcquireResult.CANCELLED -> {
+                    val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueStart)
+                    android.util.Log.i(TAG, "${cfg.label} 排队已取消（等待 ${waitedMs}ms）")
+                    onResult(null, "cancelled"); return
                 }
-            } finally {
-                cancel?.unregister(commitCall)
+                AcquireResult.TIMEOUT -> {
+                    android.util.Log.w(TAG, "${cfg.label} 排队超时（${QUEUE_WAIT_MS / 1000}s），未创建会话")
+                    out(TraeUpstream.errorFrame("${cfg.label}并发已满，排队超时，请稍后重试", "intl_queue_timeout"))
+                    onResult(null, "intl_queue_timeout")
+                    return
+                }
+                AcquireResult.OK -> {
+                    acquired = true
+                    val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueStart)
+                    android.util.Log.i(TAG, "${cfg.label} 排队结束，等待 ${waitedMs}ms 后获得名额")
+                }
             }
-        } catch (e: Exception) {
-            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            out(TraeUpstream.errorFrame("${cfg.label} commit 异常: ${e.javaClass.simpleName}", "intl_commit_exception"))
-            onResult(null, "intl_commit:exception")
-            return
+        }
+        if (!acquired) return  // 理论兜底，防止未拿到名额却释放
+
+        var createdSid: String? = null
+        var sessionOk = false
+        var finished = false
+        fun finish(usage: JSONObject?, err: String?) {
+            if (finished) return
+            finished = true
+            if (err == null) sessionOk = true
+            onResult(usage, err)
         }
 
-        // ---------- ③ 订阅事件流 ----------
-        val evReq = headers("${cfg.host}$EP_SESSIONS/$sid/events?reply_to_message_id=$mid", traeToken, cfg)
-            .get()
-            .header("Accept", "text/event-stream")
-            .build()
         try {
-            val eventCall = client.newCall(evReq)
-            cancel?.register(eventCall)
+            // ---------- ① 建会话（带 tools 失败就摘掉重试一次，工具字段是尽力而为） ----------
+            val body = createBody(userText, model, uid, reuse ?: "", cfg)
+            val ts = toolSetting(prepared)
+            var created: CreateResult
             try {
-                eventCall.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val t = resp.body?.string().orEmpty()
-                        out(TraeUpstream.errorFrame("${cfg.label}事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
-                        onResult(null, "intl_events:${resp.code}")
-                        return
+                created = createSession(body, ts, traeToken, uid, cfg, cancel)
+                // 991502 是创建前拒绝、不产生僵尸会话；本地名额已限 2，仍遇到多半是外部客户端占了名额。
+                // 在总排队时限内短暂退避重试；991210/409 绝不重试（每次重试可能多落一个僵尸）。
+                var retry = 0
+                while (created.messageId == NO_SESSION && isParallelLimitError(created.errorBody) &&
+                       retry < RETRY_991502_MAX && cancel?.isCancelled != true) {
+                    val remainMs = TimeUnit.NANOSECONDS.toMillis(queueDeadline - System.nanoTime())
+                    if (remainMs <= 0) break
+                    val sleepMs = minOf(RETRY_991502_GAP_MS, remainMs)
+                    retry++
+                    android.util.Log.i(TAG, "${cfg.label} 上游并发已满(991502)，${sleepMs}ms 后重试($retry/$RETRY_991502_MAX)")
+                    try { Thread.sleep(sleepMs) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt(); break
                     }
-                    streamEvents(resp.body!!.source(), out, onResult)
+                    if (cancel?.isCancelled == true) break
+                    created = createSession(body, ts, traeToken, uid, cfg, cancel)
                 }
-            } finally {
-                cancel?.unregister(eventCall)
+            } catch (e: Exception) {
+                if (cancel?.isCancelled == true) { finish(null, "cancelled"); return }
+                out(TraeUpstream.errorFrame("${cfg.label}建会话异常: ${e.javaClass.simpleName}: ${e.message}", "intl_create_exception"))
+                finish(null, "intl_create:exception")
+                return
             }
+            if (created.messageId == NO_SESSION) {
+                if (cancel?.isCancelled == true) { finish(null, "cancelled"); return }
+                android.util.Log.w(TAG, "${cfg.label}建会话失败 http ${created.sessionId} body=${created.errorBody.replace('\n', ' ').replace('\r', ' ').take(500)}")
+                val hint = when {
+                    created.errorBody.contains("991210") -> "（991210：上下文超过 20000 字符上限或账号并发冲突）"
+                    created.errorBody.contains("991502") -> "（991502：账号并发会话已满）"
+                    else -> ""
+                }
+                out(TraeUpstream.errorFrame("${cfg.label}建会话失败 http ${created.sessionId}$hint", "intl_create_${created.sessionId}"))
+                finish(null, "intl_create:${created.sessionId}")
+                return
+            }
+            val sid = created.sessionId
+            val mid = created.messageId
+            if (sid.isBlank()) {
+                out(TraeUpstream.errorFrame("${cfg.label}建会话未返回 chat_session_id", "intl_create_no_session"))
+                finish(null, "intl_create:no_session")
+                return
+            }
+            // 只有新建的会话才由本轮负责清理；复用旧会话失败时不删，避免误删历史会话。
+            if (sid != reuse) createdSid = sid
+            rememberSession(key, sid)
+            if (cancel?.isCancelled == true) { finish(null, "cancelled"); return }
+
+            // ---------- ② commit（少了它模型不会生成） ----------
+            try {
+                val cb = JSONObject().put("title", userText.take(80)).toString()
+                val commitCall = client.newCall(postJson("${cfg.host}$EP_SESSIONS/$sid/commit", traeToken, cb, cfg))
+                cancel?.register(commitCall)
+                try {
+                    commitCall.execute().use { r ->
+                        if (!r.isSuccessful) {
+                            val t = r.body?.string().orEmpty()
+                            out(TraeUpstream.errorFrame("${cfg.label} commit 失败 http ${r.code}: ${t.take(200)}", "intl_commit_${r.code}"))
+                            finish(null, "intl_commit:${r.code}")
+                            return
+                        }
+                    }
+                } finally {
+                    cancel?.unregister(commitCall)
+                }
+            } catch (e: Exception) {
+                if (cancel?.isCancelled == true) { finish(null, "cancelled"); return }
+                out(TraeUpstream.errorFrame("${cfg.label} commit 异常: ${e.javaClass.simpleName}", "intl_commit_exception"))
+                finish(null, "intl_commit:exception")
+                return
+            }
+
+            // ---------- ③ 订阅事件流 ----------
+            val evReq = headers("${cfg.host}$EP_SESSIONS/$sid/events?reply_to_message_id=$mid", traeToken, cfg)
+                .get()
+                .header("Accept", "text/event-stream")
+                .build()
+            try {
+                val eventCall = client.newCall(evReq)
+                cancel?.register(eventCall)
+                try {
+                    eventCall.execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            val t = resp.body?.string().orEmpty()
+                            out(TraeUpstream.errorFrame("${cfg.label}事件流失败 http ${resp.code}: ${t.take(200)}", "intl_events_${resp.code}"))
+                            finish(null, "intl_events:${resp.code}")
+                            return
+                        }
+                        streamEvents(resp.body!!.source(), out) { u, e -> finish(u, e) }
+                    }
+                } finally {
+                    cancel?.unregister(eventCall)
+                }
+            } catch (e: Exception) {
+                if (cancel?.isCancelled == true) { finish(null, "cancelled"); return }
+                out(TraeUpstream.errorFrame("${cfg.label}事件流异常: ${e.javaClass.simpleName}: ${e.message}", "intl_events_exception"))
+                finish(null, "intl_events:exception")
+            }
+        } finally {
+            if (createdSid != null && !sessionOk) {
+                val sid = createdSid!!
+                forgetSession(key, sid)
+                val deleted = deleteSession(sid, traeToken, cfg)
+                android.util.Log.i(TAG, "${cfg.label}清理未完成会话 ${sid.take(12)}… -> ${if (deleted) "成功" else "失败"}")
+            }
+            gate.release()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 按账号排队 / 失败清理
+    // ------------------------------------------------------------------
+
+    private const val QUEUE_LIMIT = 2
+    private const val QUEUE_WAIT_MS = 60_000L
+    private const val QUEUE_POLL_MS = 200L
+    private const val RETRY_991502_GAP_MS = 1_500L
+    private const val RETRY_991502_MAX = 2
+
+    private enum class AcquireResult { OK, CANCELLED, TIMEOUT }
+
+    /** 同一账号（按 host + uid 区分）共享 remote/v1 并发名额。 */
+    private val queueGates = ConcurrentHashMap<String, Semaphore>()
+
+    private fun accountKey(cfg: Cfg, uid: String): String = "${cfg.host}\u0000$uid"
+
+    /** 拿不到名额时分片等待并检查取消/超时；不阻塞客户端断开。 */
+    private fun acquireQueueSlot(gate: Semaphore, cancel: CancelSignal?, deadlineNanos: Long): AcquireResult {
+        while (true) {
+            if (cancel?.isCancelled == true) return AcquireResult.CANCELLED
+            val remainNanos = deadlineNanos - System.nanoTime()
+            if (remainNanos <= 0) return AcquireResult.TIMEOUT
+            val sliceMs = minOf(QUEUE_POLL_MS,
+                TimeUnit.NANOSECONDS.toMillis(remainNanos).coerceAtLeast(1))
+            try {
+                if (gate.tryAcquire(sliceMs, TimeUnit.MILLISECONDS)) return AcquireResult.OK
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return AcquireResult.CANCELLED
+            }
+        }
+    }
+
+    /** 上游账号并发已满：991502 在建会话前拒绝，不产生僵尸会话，可短暂重试。 */
+    internal fun isParallelLimitError(errorBody: String): Boolean =
+        errorBody.contains("991502") || errorBody.contains("solo_agent_parallel_limit")
+
+    private fun forgetSession(key: String, sid: String) {
+        if (key.isNotEmpty() && sessions[key] == sid) sessions.remove(key)
+    }
+
+    /** 失败/取消后清掉已创建的会话；短超时、失败只记日志，不阻塞名额释放太久。 */
+    private fun deleteSession(sid: String, token: String, cfg: Cfg): Boolean {
+        val call = cleanupClient.newCall(
+            headers("${cfg.host}$EP_SESSIONS/$sid", token, cfg).delete().build()
+        )
+        return try {
+            call.execute().use { r -> r.isSuccessful || r.code == 404 }
         } catch (e: Exception) {
-            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            out(TraeUpstream.errorFrame("${cfg.label}事件流异常: ${e.javaClass.simpleName}: ${e.message}", "intl_events_exception"))
-            onResult(null, "intl_events:exception")
+            android.util.Log.w(TAG, "${cfg.label}清理会话异常: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -372,7 +504,7 @@ object TraeIntlUpstream {
         cfg: Cfg,
         cancel: CancelSignal?,
     ): CreateResult {
-        val lock = createLocks.computeIfAbsent("${cfg.host}\u0000$uid") { Any() }
+        val lock = createLocks.computeIfAbsent(accountKey(cfg, uid)) { Any() }
         synchronized(lock) {
             val first = tryCreate("${cfg.host}$EP_SESSIONS", token, body, toolSetting, cfg, cancel)
             if (first.messageId != NO_SESSION || toolSetting == null || cancel?.isCancelled == true) return first
@@ -391,7 +523,7 @@ object TraeIntlUpstream {
      */
     internal fun retryWithoutTools(status: String, errorBody: String): Boolean {
         if (status == "409" || status == "429") return false
-        if (errorBody.contains("991210") || errorBody.contains("991502")) return false
+        if (errorBody.contains("991210") || isParallelLimitError(errorBody)) return false
         return true
     }
 
@@ -838,5 +970,35 @@ object TraeIntlUpstream {
             "自检失败：429/991502 不应再重试"
         }
         check(retryWithoutTools("400", "invalid tool_plus_setting")) { "自检失败：工具字段错误应允许摘掉重试" }
+
+        // ---- remote/v1 并发闸门 / 991502 判定 ----
+        val gate = Semaphore(QUEUE_LIMIT, true)
+        check(gate.tryAcquire() && gate.tryAcquire()) { "自检失败：队列上限应允许 $QUEUE_LIMIT 个名额" }
+        check(!gate.tryAcquire()) { "自检失败：超过上限的第 3 个名额不应直接拿到" }
+        gate.release()
+        check(gate.tryAcquire()) { "自检失败：释放名额后应能立即拿到" }
+        gate.release(); gate.release()
+
+        check(isParallelLimitError("""{"code":991502,"error":{"reason":"solo_agent_parallel_limit"}}""")) {
+            "自检失败：应识别 991502 并发上限"
+        }
+        check(!isParallelLimitError("""{"code":991210,"message":"operation_in_progress"}""")) {
+            "自检失败：991210 不是并发上限，不应归入 991502 重试"
+        }
+        // 已经取消的等待应立即返回 CANCELLED，不占着线程等满
+        val busy = Semaphore(1, true)
+        check(busy.tryAcquire()) { "自检失败：自检信号量初始化失败" }
+        val cancelled = CancelSignal().also { it.cancel() }
+        check(acquireQueueSlot(busy, cancelled, System.nanoTime() + TimeUnit.SECONDS.toNanos(1)) ==
+            AcquireResult.CANCELLED) { "自检失败：取消后排队应立即返回 CANCELLED" }
+        // 名额满了且未取消 → 到点返回 TIMEOUT
+        check(acquireQueueSlot(busy, null, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50)) ==
+            AcquireResult.TIMEOUT) { "自检失败：排队超时应返回 TIMEOUT" }
+        busy.release()
+
+        check(accountKey(CN, "u1") != accountKey(INTL, "u1") &&
+            accountKey(CN, "u1") != accountKey(CN, "u2")) {
+            "自检失败：账号排队 key 必须按 host + uid 隔离"
+        }
     }
 }
