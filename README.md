@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.68-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.70-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -64,6 +64,11 @@
 - **国内服恢复旧直连**（0.4.52）：4011 的真因是聊天请求漏发 `X-Device-Id`（上游只要求该头存在、纯数字、
   `< 2^52`），旧端点并未废弃；已恢复 `llm_utils_chat` 快路径（1～1.5s、prompt ~35 token），每个账号用
   自己派生的设备号，失败且尚未吐正文时自动回落 remote/v1
+- **remote/v1 稳定性**（0.4.69～0.4.70）：修复国内服回落 remote/v1 的 409 / 991210——上游对 query
+  有 20000 字符硬上限，超长会话发送前裁剪到 19800 字符（保留头尾、中段写省略说明、不切坏 emoji），
+  不再因超长被拒并留下僵尸会话；同账号建会话串行化、409/429 不重试。remote/v1 再按账号限制
+  最多 2 路并发（从建会话占到事件流结束），第 3 路最多排队 60 秒（客户端断开即取消等待），
+  991502 短暂退避重试；失败或取消会 `DELETE` 清理本轮新建会话。旧直连快路径不受影响
 - **设备身份（指纹）**：每个账号按 uid 派生自己的一套标识（15 位纯数字 `X-Device-Id` 等），聊天与签到共用，
   不落盘、重启不变、多账号不互撞；界面上**不展示、也不提供手动随机/切换**（保持现状）
 - **界面显示口径统一**（0.4.50）：签到状态解析校验业务码（登录失效不再被读成「未开放签到」）、
@@ -106,7 +111,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （点开直接是当前最新公开发布，最新公开为 **v0.4.68**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （点开直接是当前最新公开发布，最新公开为 **v0.4.70**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App
    （0.4.65 起只保留国服登录入口，国际服登录按钮已置灰关闭）；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；
