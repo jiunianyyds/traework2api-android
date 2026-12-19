@@ -3,6 +3,27 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.71] - 2026-12-19
+`versionName` 0.4.70 → **0.4.71**、`versionCode` 74 → **75**。
+
+移除 remote/v1 聊天接口，CN/SG 统一只走 `llm_utils_chat` 直连：
+
+1. **删除 `TraeIntlUpstream.kt`**：remote/v1 三段式（建会话 → commit → events）、云端沙箱、
+   `capQuery` 19800 裁剪、按账号 2 路并发排队、991502 重试、失败会话清理与相关自检全部移除；
+   `MainActivity` 删除其 selfCheck 调用与日志过滤。仅保留 `TraeUpstream` 的 `/api/remote/v1/models`
+   模型目录读取（只拉模型名单/顺序，不是聊天接口）。
+2. **`TraeUpstream.chatStream` 直连化**：CN/SG 都只走 `POST {agentHost}/api/agent/v3/llm_utils_chat`，
+   不再回落 remote/v1 云端沙箱；直连未吐正文前遇到流内 `4001/4023`（function 与模型不匹配）时
+   按候选 function 最多再试一次，其它错误直接输出中文错误帧，让客户端的本地工具/文件访问始终留在本地。
+3. **区域配置**：`TraeRegion` 新增 `chatFunction`（CN=`solo_work_remote`，SG=`solo_work_lite`）；
+   SG `agentHost` 改为参考项目实测的 `https://coresg-normal.trae.ai`（US `coreva-normal` 当前未覆盖，
+   国际服登录仍关闭，本机无 SG 账号未端到端实测）；SG 模型名录查询改为
+   `functions=solo_agent_remote,solo_work_remote` 并取 `solo_agent_remote` 组。
+4. **错误码处理**：`solo:1005` → 当前账号套餐不支持该模型（需会员），不重试；`4011/3004/4017`
+   视为限流（`LocalFakeServer` 冷却换号）；`4008` 额度用完；`4001/4023` 候选 function 重试仍失败
+   则报错；非流式 502 错误文案复用同一套中文映射。
+5. **自检**：补充 CN/SG 候选 function、1005/4011 映射、错误分类用例，清理 remote/v1 残留用例。
+
 ## [0.4.70] - 2026-12-18
 `versionName` 0.4.69 → **0.4.70**、`versionCode` 73 → **74**。
 

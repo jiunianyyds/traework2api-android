@@ -145,11 +145,13 @@ class LocalFakeServer(initialApiKey: String) {
 
             // 换号判定的边界：换错了会白耗另一个账号的额度、并把真错误藏起来。
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }
-            check(retryableUpstreamError("intl_create:429")) { "自检失败：429 应换号" }
+            check(retryableUpstreamError("solo:http:429")) { "自检失败：429 应冷却换号" }
+            check(classifyUpstreamError("solo:4011") == UpstreamAction.COOLDOWN) { "自检失败：直连 4011 限流应冷却换号" }
             check(retryableUpstreamError("http:503")) { "自检失败：5xx 应换号" }
-            check(retryableUpstreamError("intl_events:exception")) { "自检失败：非 http 类错误应保守换号" }
+            check(retryableUpstreamError("solo:exception:IOException")) { "自检失败：非数字错误码应保守换号" }
             check(!retryableUpstreamError("http:400")) { "自检失败：400 是请求本身的问题，换谁都一样，不该换号" }
-            check(!retryableUpstreamError("intl_commit:404")) { "自检失败：404 不该换号" }
+            check(!retryableUpstreamError("solo:1005")) { "自检失败：1005 套餐不支持不该换号" }
+            check(!retryableUpstreamError("solo:4001")) { "自检失败：4001 function 不匹配不该换号" }
             check(!retryableUpstreamError("http:422")) { "自检失败：422 不该换号" }
             check(retryableUpstreamError("http:500")) { "自检失败：500 应换号" }
 
@@ -341,7 +343,8 @@ class LocalFakeServer(initialApiKey: String) {
                 ?: return UpstreamAction.SWITCH_ACCOUNT
             return when (code) {
                 401, 403 -> UpstreamAction.SWITCH_ACCOUNT
-                429 -> UpstreamAction.COOLDOWN
+                429, 3004, 4011, 4017 -> UpstreamAction.COOLDOWN
+                1005, 4008 -> UpstreamAction.FAIL_FAST
                 in 500..599 -> UpstreamAction.SWITCH_ACCOUNT
                 else -> UpstreamAction.FAIL_FAST
             }
@@ -913,7 +916,7 @@ class LocalFakeServer(initialApiKey: String) {
                     // 客户端于是收到一个 HTTP 200、`content:""`、`finish_reason:"stop"` 的
                     // "成功"响应，既不报错也不会重试，用户只能看到空气泡。
                     if (!streaming && err != null) {
-                        writeJson(out, 502, openAIError("upstream_error", "上游请求失败：$err"))
+                        writeJson(out, 502, openAIError("upstream_error", TraeUpstream.soloErrorMessage(err)))
                     } else {
                         // ponytail: 上游"已经吐了半截正文再中断"时仍回 200（内容保留给用户），
                         // finish_reason 由 done 帧决定；要精确区分截断，得在聚合结果里加自定义字段，

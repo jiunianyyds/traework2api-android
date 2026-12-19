@@ -9,8 +9,9 @@ package com.example.traework2api
  * 宁可明确说"没配"，也不要偷偷用一个错的值去连上游。
  *
  * ⚠️ **国际服（SG）已冻结为「未开发」**（2026-09-23 用户决定，见 [isSupported]）：
- * 登录入口已关闭，聊天不支持多轮上下文、外部工具调不了，且免费额度约 $1/月。
- * **代码保留但不再投入**；UI 上明确标注并引导用户用国服。要恢复就把 [isSupported] 改回去。
+ * 登录入口已关闭，且免费额度约 $1/月；聊天已统一走 `llm_utils_chat` 直连（host/function
+ * 取自其他项目的实测配置，本机没有 SG 账号可端到端验证）。**代码保留但不再投入**；
+ * UI 上明确标注并引导用户用国服。要恢复就把 [isSupported] 改回去。
  *
  * 来源：
  * - CN：reference/traework2api（Go，已实测）+ 本工程模拟器实测。
@@ -39,6 +40,9 @@ enum class TraeRegion(
 
     /** OAuth ClientID。空=该区域尚未支持。 */
     val clientId: String,
+
+    /** 直连聊天 `llm_utils_chat` 的默认 function（模型表没有归属时使用）。 */
+    val chatFunction: String,
 ) {
     CN(
         id = "cn",
@@ -48,23 +52,21 @@ enum class TraeRegion(
         oauthHost = "https://api.trae.com.cn",
         consoleHost = "https://www.trae.cn",
         clientId = "en1oxy7wnw8j9n", // SOLO stable（实测）
+        chatFunction = "solo_work_remote",
     ),
 
     SG(
         id = "sg",
         /**
-         * 国际服的**聊天 host**。注意它与国内服是**两套完全不同的协议**，
-         * 不能拿这个 host 去 POST /api/agent/v3/llm_utils_chat。
+         * 国际服的**直连聊天 host**：`POST /api/agent/v3/llm_utils_chat`。
          *
-         * ✅ 2026-09-23 实测确定：国际服聊天走 `core-normal.trae.ai/api/remote/v1`，
-         * 三段式（POST /chat_sessions → POST /{id}/commit → GET /{id}/events），
-         * 实现见 `TraeIntlUpstream.kt`（协议来自浏览器 Network 抓包，非第三方文档）。
-         *
-         * ⚠️ 曾经这里填的是 `a0ai-api-sg.byteintlapi.com`（来自某个项目的 README 版本表），
-         * 实测它是**错误入口**：把国际服 token 发过去只会得到 `4001 param is invalid`。
-         * 那个域名在权威逆向项目里零出现，别再填回来。
+         * 依据参考项目实测（dsh-connect-trae 2026-09-15 用 SG 凭证验证 `gpt-5.4`
+         * 经 `coresg-normal.trae.ai/api/agent/v3/llm_utils_chat` 返回 HTTP 200 + 完整 SSE；
+         * magpie 的 Trae 插件同样把 Global SG 的模型 host 配成该域名）。
+         * 旧 remote/v1 聊天用的 `core-normal.trae.ai` 已不再用于聊天，别再填回来。
+         * US 区域（参考项目记为 `coreva-normal.trae.ai`）当前枚举未覆盖，只支持 SG。
          */
-        agentHost = "https://core-normal.trae.ai",
+        agentHost = "https://coresg-normal.trae.ai",
         // 以下三项为 2026-09-23 实测得出（模拟器内 curl 验证）：
         // ExchangeToken 在多个 trae.ai host 上都返回与国内服**同构**的错误结构
         // （ResponseMetadata.Error.Code=10101 / StandardCode=040004，仅文案中英差异），
@@ -74,6 +76,7 @@ enum class TraeRegion(
         oauthHost = "https://ug-normal.trae.ai",
         consoleHost = "https://www.trae.ai",
         clientId = "ono9krqynydwx5",
+        chatFunction = "solo_work_lite",
     );
 
     /** 该区域是否已具备完整可用配置（缺 OAuth 就只能转发、不能登录）。 */
@@ -85,14 +88,14 @@ enum class TraeRegion(
     /** 额度/签到接口是否可用。 */
     val canQueryQuota: Boolean get() = ugHost.isNotBlank()
 
-    // 注：曾有 canChat 能力位用于拦截"国际服聊天未实现"。现已两区域都实现（协议不同，
-    // 由 TraeUpstream.chatStream 按区域分派），无调用者，故删除以免留下恒真死代码。
-    // 将来若某区域聊天确实不可用，在 chatStream 的分派处直接给一句人话错误即可。
+    // 注：曾有 canChat 能力位用于拦截"国际服聊天未实现"。现已两区域都走 llm_utils_chat 直连
+    // （由 TraeUpstream.chatStream 按区域 host/function 处理），无调用者，故删除以免留下恒真死代码。
+    // 将来若某区域聊天确实不可用，在 chatStream 入口直接给一句人话错误即可。
 
     /**
      * 该区域是否视为**已开发/受支持**。SG（国际服）**冻结为未开发**（2026-09-23 用户决定）：
-     * 登录能通，但聊天半残（无多轮上下文、外部工具调不了），且免费额度极少（约 $1/月），
-     * 不值得继续投入。代码保留（以后额度够/拿到协议还能捡回来），但 UI 明确标注、引导到国服。
+     * 登录入口已关闭，且免费额度极少（约 $1/月）；聊天已改直连但配置未在本机实测，
+     * 不值得继续投入。代码保留（以后额度够/拿到账号还能捡回来），但 UI 明确标注、引导到国服。
      *
      * 判据收在这**一处**，UI/日志/守卫都读它 —— 免得"未开发"这个状态散落在多个 if 里各写各的。
      */
@@ -100,7 +103,7 @@ enum class TraeRegion(
 
     /** 未开发时给用户看的一句话（已开发则为空）。 */
     val unsupportedNote: String
-        get() = if (isSupported) "" else "未开发：登录功能已关闭，聊天不支持多轮上下文与外部工具调用；" +
+        get() = if (isSupported) "" else "未开发：登录功能已关闭；国际服直连配置尚未在本机实测；" +
             "且免费额度极少（约 \$1/月）。建议使用国服。"
 
     companion object {
@@ -169,7 +172,10 @@ enum class TraeRegion(
             check(CN.agentHost.startsWith("https://")) { "自检失败：CN agentHost 应为 https" }
             check(CN.userRegionHeader == "CN") { "自检失败：CN 的 X-User-Region 应为 CN" }
             check(SG.canLogin) { "自检失败：SG 常量应齐全（oauthHost/consoleHost/clientId 都不能为空）" }
-            check(SG.agentHost.startsWith("https://")) { "自检失败：SG agentHost 应为 https" }
+            check(SG.agentHost == "https://coresg-normal.trae.ai") { "自检失败：SG 直连聊天 host 应为 coresg-normal" }
+            check(CN.chatFunction == "solo_work_remote" && SG.chatFunction == "solo_work_lite") {
+                "自检失败：CN/SG 直连默认 function 配置不对"
+            }
             check(CN.agentHost != SG.agentHost) { "自检失败：CN/SG 的 agentHost 不应相同" }
             check(CN.oauthHost != SG.oauthHost) { "自检失败：CN/SG 的 oauthHost 不应相同" }
             check(CN.consoleHost != SG.consoleHost) { "自检失败：CN/SG 的 consoleHost 不应相同" }

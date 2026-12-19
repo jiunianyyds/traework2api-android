@@ -258,8 +258,6 @@ class MainActivity : Activity() {
         BatchCheckin.selfCheck()
         // 积分监测的换号判据：余额未知（null）被判成 0 会因一次网络抖动把好好的账号切走。
         CreditMonitor.selfCheck()
-        // 国际服 plan_item 累积快照 → 增量的 diff 自检（错则客户端看到内容重复）
-        TraeIntlUpstream.selfCheck()
         // 上游模型表解析自检：空 config_name 必须跳过、非聊天项必须过滤、name/context 回落规则
         // （解析错会让"刷新模型"把好好的清单覆盖成垃圾）。
         TraeUpstream.selfCheck()
@@ -2366,7 +2364,7 @@ class MainActivity : Activity() {
         val lines = runCatching {
             val proc = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-t", "200"))
             proc.inputStream.bufferedReader().readLines()
-                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") || it.contains("TraeIntlUpstream") }
+                .filter { it.contains("LocalFakeServer") || it.contains("Gateway") || it.contains("TraeUpstream") }
                 .takeLast(60)
                 .reversed()   // logcat 是时间正序；排障要看的是「刚刚发生了什么」，放顶上
         }.getOrDefault(listOf("（读不到系统日志）"))
