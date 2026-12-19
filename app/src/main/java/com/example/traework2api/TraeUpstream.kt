@@ -9,7 +9,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.thread
 
 /**
  * 上游请求取消信号：客户端断开/取消对话时调用 [cancel]，
@@ -42,6 +45,87 @@ class CancelSignal {
             }
         }
         for (c in pending) runCatching { c.cancel() }
+    }
+}
+
+private const val QUEUE_WAIT_MS = 60_000L
+private const val QUEUE_POLL_MS = 150L
+
+/**
+ * 单账号的本地并发闸门：名额按 [limit] 动态判断（1 路或 2 路），多出来的请求按 FIFO 公平排队。
+ * 等待期间每 [QUEUE_POLL_MS] 醒一次检查取消/超时，客户端断开不用等满 60 秒。
+ */
+internal class AccountGate {
+    enum class Result { OK, CANCELLED, TIMEOUT }
+
+    private class Waiter
+
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private val waiters = java.util.ArrayDeque<Waiter>()
+    private var active = 0
+
+    fun acquire(limit: Int, cancel: CancelSignal?, timeoutMs: Long = QUEUE_WAIT_MS): Result {
+        if (cancel?.isCancelled == true) return Result.CANCELLED
+        val max = limit.coerceAtLeast(1)
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(0))
+        val me = Waiter()
+        var queued = false
+        lock.lock()
+        try {
+            if (waiters.isEmpty() && active < max) {
+                active++
+                return Result.OK
+            }
+            waiters.addLast(me)
+            queued = true
+            while (true) {
+                if (cancel?.isCancelled == true) return Result.CANCELLED
+                val remain = deadlineNanos - System.nanoTime()
+                if (remain <= 0) return Result.TIMEOUT
+                if (waiters.peekFirst() === me && active < max) {
+                    waiters.removeFirst()
+                    queued = false
+                    active++
+                    return Result.OK
+                }
+                try {
+                    changed.awaitNanos(minOf(remain, TimeUnit.MILLISECONDS.toNanos(QUEUE_POLL_MS)))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return Result.CANCELLED
+                }
+            }
+        } finally {
+            if (queued) {
+                waiters.remove(me)
+                changed.signalAll()
+            }
+            lock.unlock()
+        }
+    }
+
+    fun release() {
+        lock.lock()
+        try {
+            if (active <= 0) return
+            active--
+            changed.signalAll()
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** 当前是否有空闲名额（没有等待者且在途数未满）。 */
+    fun hasIdleSlot(limit: Int): Boolean {
+        val max = limit.coerceAtLeast(1)
+        lock.lock()
+        try { return waiters.isEmpty() && active < max } finally { lock.unlock() }
+    }
+
+    fun waiterCount(): Int {
+        lock.lock()
+        try { return waiters.size } finally { lock.unlock() }
     }
 }
 
@@ -1227,7 +1311,84 @@ object TraeUpstream {
         check(queueEnds == 1) { "自检失败：离开队列后 onQueueEnd 应且只应回调一次" }
         check(chunksBeforeQueueEnd == 0) { "自检失败：出正文前就应结束排队态" }
         check(chunks.any { it.contains("\"choices\"") }) { "自检失败：排队后的 output 应正常产出正文块" }
+
+        // ---- 本地按账号排队：动态上限 / 取消 / 超时 / FIFO ----
+        run {
+            check(effectiveConcurrencyLimit(0) == 1 && effectiveConcurrencyLimit(1) == 1) {
+                "自检失败：单可用账号并发上限应为 1"
+            }
+            check(effectiveConcurrencyLimit(2) == 2 && effectiveConcurrencyLimit(5) == 2) {
+                "自检失败：多可用账号每号并发上限应为 2"
+            }
+            val gate = AccountGate()
+            check(gate.acquire(1, null, 1000) == AccountGate.Result.OK) { "自检失败：1 路闸门应能拿到第 1 个名额" }
+            check(!gate.hasIdleSlot(1)) { "自检失败：1 路闸门占满后不应有空闲名额" }
+            check(gate.acquire(1, null, 30) == AccountGate.Result.TIMEOUT) { "自检失败：闸门占满时第 2 个请求应等待超时" }
+            // 动态上限 2：占着 1 个名额时还能再拿第 2 个，但第 3 个必须等
+            check(gate.acquire(2, null, 1000) == AccountGate.Result.OK) { "自检失败：2 路闸门应允许第 2 个并发" }
+            check(!gate.hasIdleSlot(2)) { "自检失败：2 路闸门占满后不应有空闲名额" }
+            check(gate.acquire(2, null, 30) == AccountGate.Result.TIMEOUT) { "自检失败：2 路闸门占满后第 3 个请求应等待" }
+            gate.release()
+            gate.release()
+            check(gate.hasIdleSlot(1)) { "自检失败：释放名额后闸门应重新空闲" }
+
+            val cancelled = CancelSignal().also { it.cancel() }
+            check(gate.acquire(1, cancelled, 1000) == AccountGate.Result.CANCELLED) {
+                "自检失败：已取消的请求排队应立即返回 CANCELLED"
+            }
+
+            // 公平 FIFO：先排队的线程先拿到名额；第二个必须等第一个释放
+            val fair = AccountGate()
+            check(fair.acquire(1, null, 1000) == AccountGate.Result.OK) { "自检失败：FIFO 测试初始化失败" }
+            val order = java.util.Collections.synchronizedList(ArrayList<String>())
+            val first = thread(name = "gate-fifo-1", isDaemon = true) {
+                if (fair.acquire(1, null, 2000) == AccountGate.Result.OK) {
+                    order.add("t1")
+                    Thread.sleep(60)
+                    fair.release()
+                }
+            }
+            val deadline1 = System.currentTimeMillis() + 1000
+            while (fair.waiterCount() < 1 && System.currentTimeMillis() < deadline1) Thread.sleep(5)
+            check(fair.waiterCount() == 1) { "自检失败：FIFO 第 1 个等待者未入队" }
+            val second = thread(name = "gate-fifo-2", isDaemon = true) {
+                if (fair.acquire(1, null, 2000) == AccountGate.Result.OK) {
+                    order.add("t2")
+                    fair.release()
+                }
+            }
+            val deadline2 = System.currentTimeMillis() + 1000
+            while (fair.waiterCount() < 2 && System.currentTimeMillis() < deadline2) Thread.sleep(5)
+            check(fair.waiterCount() == 2) { "自检失败：FIFO 第 2 个等待者未入队" }
+            fair.release()
+            first.join(2000)
+            second.join(2000)
+            check(!first.isAlive && !second.isAlive) { "自检失败：排队线程未在限时内结束" }
+            check(order == listOf("t1", "t2")) { "自检失败：排队应按 FIFO 公平放行，得到 $order" }
+
+            check(accountKey(TraeRegion.CN, "u1") != accountKey(TraeRegion.SG, "u1") &&
+                accountKey(TraeRegion.CN, "u1") != accountKey(TraeRegion.CN, "u2")) {
+                "自检失败：账号排队 key 必须按 host + uid 隔离"
+            }
+            check(soloErrorMessage("local_queue_timeout").contains("本地排队")) {
+                "自检失败：本地排队超时应返回中文提示"
+            }
+        }
     }
+
+    /** 同一账号（按 host + uid 区分）本地并发闸门；不同账号互不阻塞。 */
+    private val queueGates = ConcurrentHashMap<String, AccountGate>()
+
+    private fun accountKey(region: TraeRegion, uid: String): String = "${region.agentHost}\u0000$uid"
+
+    /** 单可用账号 1 路，多可用账号每号 2 路。 */
+    internal fun effectiveConcurrencyLimit(usableAccounts: Int): Int = if (usableAccounts >= 2) 2 else 1
+
+    internal fun hasIdleSlot(region: TraeRegion, uid: String, limit: Int): Boolean =
+        queueGates[accountKey(region, uid)]?.hasIdleSlot(limit) ?: true
+
+    internal fun waiterCount(region: TraeRegion, uid: String): Int =
+        queueGates[accountKey(region, uid)]?.waiterCount() ?: 0
 
     /**
      * 转发到 Trae 并流式转换。每产生一块要写给客户端的内容就调用 [out]（已是完整 `data: ...\n\n`）。
@@ -1237,11 +1398,15 @@ object TraeUpstream {
      * `4001/4023`（function 与模型不匹配），按候选 function 再试一次；其它错误或两次都失败则
      * 直接给客户端中文错误帧（1005 = 套餐不支持、4011/3004/4017 = 限流、4008 = 额度用完）。
      *
+     * 本地按账号排队：名额覆盖整个 chatStream（含候选 function 重试），拿不到名额最多等 60 秒，
+     * 等待可被 [cancel] 打断；超时给中文错误帧，不向客户端暴露半截内容。
+     *
      * @param region **必须是本次请求所用 token 所属的区域**（`cred.region`），由调用方显式传入。
      *   以前这里是入口快照 `TraeRegion.current`，但那个全局量会被并发路径改写
      *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
      *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
      *   （账号区域串号）。显式传参后这类竞态从根上不存在。
+     * @param concurrencyLimit 本次请求的每账号并发上限（调用方按发起请求时可用账号数算好：1 路或 2 路）。
      * @param onQueue 上游每发来一次排队名次（约每 3 秒）就回调一次（后台线程），参数 = 前面还排着多少
      *   个请求（position-1，0 = 下一个就是你）。节拍/合并/弹窗由 App 侧统一处理，回复正文不写排队文字。
      */
@@ -1254,55 +1419,79 @@ object TraeUpstream {
         cancel: CancelSignal? = null,
         onQueue: (Int) -> Unit = {},
         onQueueEnd: () -> Unit = {},
+        concurrencyLimit: Int = 1,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
-        var emitted = false
-        var usage: JSONObject? = null
-        var err: String? = null
-        val modelFn = functionOf(ModelsRepo.current(), prepared.optString("config_name"))
-        val candidates = soloFunctionCandidates(region, modelFn)
-        for ((idx, fn) in candidates.withIndex()) {
-            var attemptUsage: JSONObject? = null
-            var attemptErr: String? = null
-            var settled = false
-            var queueEnded = false
-            val endAttemptQueue = {
-                if (!queueEnded) { queueEnded = true; onQueueEnd() }
-            }
-            val guarded: (String) -> Unit = { s ->
-                if (s.contains("\"choices\"")) emitted = true
-                out(s)
-            }
-            try {
-                soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
-                    settled = true; attemptUsage = u; attemptErr = e
-                }
-            } catch (e: Exception) {
-                settled = true
-                attemptErr = "solo:exception:${e.javaClass.simpleName}"
-            }
-            endAttemptQueue()
-            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
-            usage = attemptUsage
-            err = attemptErr ?: "solo:exception:no_result"
-            if (emitted) {
-                // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
-                // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
-                if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
-                onResult(null, err)
+        val gate = queueGates.computeIfAbsent(accountKey(region, uid)) { AccountGate() }
+        val limit = concurrencyLimit.coerceAtLeast(1)
+        val queueStart = System.nanoTime()
+        if (!gate.hasIdleSlot(limit)) {
+            android.util.Log.i(TAG, "本地账号并发已满（上限 $limit），开始排队（最多 ${QUEUE_WAIT_MS / 1000}s）")
+        }
+        when (gate.acquire(limit, cancel, QUEUE_WAIT_MS)) {
+            AccountGate.Result.CANCELLED -> { onResult(null, "cancelled"); return }
+            AccountGate.Result.TIMEOUT -> {
+                android.util.Log.w(TAG, "本地排队超时（${QUEUE_WAIT_MS / 1000}s，并发上限 $limit）")
+                out(errorFrame(soloErrorMessage("local_queue_timeout"), "local_queue_timeout"))
+                onResult(null, "local_queue_timeout")
                 return
             }
-            val next = candidates.getOrNull(idx + 1)
-            if (next != null && isWrongFunctionError(err)) {
-                android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
-                continue
+            AccountGate.Result.OK -> {
+                val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueStart)
+                if (waitedMs >= 50) android.util.Log.i(TAG, "本地排队结束，等待 ${waitedMs}ms 后获得名额（上限 $limit）")
             }
-            break
         }
-        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-        out(errorFrame(soloErrorMessage(err), soloErrorCode(err)))
-        onResult(usage, err)
+        try {
+            var emitted = false
+            var usage: JSONObject? = null
+            var err: String? = null
+            val modelFn = functionOf(ModelsRepo.current(), prepared.optString("config_name"))
+            val candidates = soloFunctionCandidates(region, modelFn)
+            for ((idx, fn) in candidates.withIndex()) {
+                var attemptUsage: JSONObject? = null
+                var attemptErr: String? = null
+                var settled = false
+                var queueEnded = false
+                val endAttemptQueue = {
+                    if (!queueEnded) { queueEnded = true; onQueueEnd() }
+                }
+                val guarded: (String) -> Unit = { s ->
+                    if (s.contains("\"choices\"")) emitted = true
+                    out(s)
+                }
+                try {
+                    soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
+                        settled = true; attemptUsage = u; attemptErr = e
+                    }
+                } catch (e: Exception) {
+                    settled = true
+                    attemptErr = "solo:exception:${e.javaClass.simpleName}"
+                }
+                endAttemptQueue()
+                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+                if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
+                usage = attemptUsage
+                err = attemptErr ?: "solo:exception:no_result"
+                if (emitted) {
+                    // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
+                    // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+                    if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
+                    onResult(null, err)
+                    return
+                }
+                val next = candidates.getOrNull(idx + 1)
+                if (next != null && isWrongFunctionError(err)) {
+                    android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
+                    continue
+                }
+                break
+            }
+            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+            out(errorFrame(soloErrorMessage(err), soloErrorCode(err)))
+            onResult(usage, err)
+        } finally {
+            gate.release()
+        }
     }
 
     /** 本次直连请求要尝试的 function 顺序（最多 2 个，只在 4001/4023 时换下一个）。 */
@@ -1339,6 +1528,7 @@ object TraeUpstream {
         "solo:4017" -> "账号被临时风控限制（4017），请稍后重试"
         "solo:4008" -> "当前账号 SOLO 额度已用完（4008）"
         "solo:4001", "solo:4023" -> "模型与当前直连通道不匹配（${err.removePrefix("solo:")}）"
+        "local_queue_timeout" -> "本地排队等待超时，当前账号请求较多，请稍后重试"
         "interrupted" -> "直连通道中断"
         else -> when {
             err.startsWith("solo:http:") -> "直连上游返回 HTTP ${err.substringAfterLast(':')}"

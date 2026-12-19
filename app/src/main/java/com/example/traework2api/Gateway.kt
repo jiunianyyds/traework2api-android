@@ -169,6 +169,40 @@ object Gateway {
                 }
             }
         }
+        // 本地按账号排队的动态上限：排除冷却中的账号后，只剩 1 个可用 → 每号 1 路；≥2 个 → 每号 2 路。
+        s.usableAccountCountProvider = {
+            val metas = runCatching { TraeAuthStore.list(app) }.getOrDefault(emptyList())
+            metas.count { !CreditMonitor.isDemoted(it.uid) }.coerceAtLeast(1)
+        }
+        // 多账号优先选空闲账号；全部满载时选排队人数更少的账号。只取本次请求用的凭证，不切 active。
+        s.accountChooser = choose@{ current, limit ->
+            val usable = runCatching { TraeAuthStore.list(app) }.getOrDefault(emptyList())
+                .filterNot { CreditMonitor.isDemoted(it.uid) }
+            if (usable.isEmpty()) return@choose null
+            val curUsable = usable.firstOrNull { it.uid == current.uid }
+            // 当前号仍可用且有空槽 → 保持当前号；当前号已冷却 → 即使只剩 1 个可用号也要切过去。
+            if (curUsable != null && TraeUpstream.hasIdleSlot(current.region, current.uid, limit)) return@choose null
+            val others = usable.filter { it.uid != current.uid }
+            if (others.isEmpty()) return@choose null
+            val picked = others.firstOrNull { TraeUpstream.hasIdleSlot(it.region, it.uid, limit) }
+                ?: run {
+                    if (curUsable == null) {
+                        others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) }
+                    } else {
+                        val curWait = TraeUpstream.waiterCount(current.region, current.uid)
+                        val best = others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) } ?: return@run null
+                        if (TraeUpstream.waiterCount(best.region, best.uid) < curWait) best else null
+                    }
+                } ?: return@choose null
+            val token = try {
+                TraeAuthApi.validTokenForUid(app, picked.uid, SIXTY_MINUTES_SEC)
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "可用账号 ${picked.uid} 取 token 失败: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (token.isNullOrBlank()) return@choose null
+            TraeAuthStore.loadByUid(app, picked.uid)?.copy(accessToken = token)
+        }
         server = s
         val ok = try {
             s.start()
