@@ -63,6 +63,8 @@ object BatchCheckin {
 
     /** 账号间隔：上游按设备维度风控，连发容易撞 9074。 */
     private const val PER_ACCOUNT_DELAY_MS = 800L
+    /** 单个账号偶发 9074 时只重试一次，给频率窗口留一点时间；不无限重试。 */
+    private const val CHECKIN_9074_RETRY_DELAY_MS = 2_000L
 
     /**
      * 触发时刻的随机抖动上限（秒）。
@@ -241,11 +243,45 @@ object BatchCheckin {
         val meta = Gateway.locked { TraeAuthStore.list(ctx) }.firstOrNull { it.uid == uid }
             ?: return PerAccount(uid, uid, "fail", -1, "账号不存在")
         val r = checkinOne(ctx, meta)
+        val todayStr = today()
+        val existing = lastResults(ctx)?.takeIf { it.date == todayStr }?.results.orEmpty()
         prefs(ctx).edit()
-            .putString(KEY_LAST_RUN_DATE, today())
-            .putString(KEY_LAST_RESULTS, toJson(listOf(r)).toString())
+            .putString(KEY_LAST_RUN_DATE, todayStr)
+            .putString(KEY_LAST_RESULTS, toJson(mergeResult(existing, r)).toString())
             .apply()
         return r
+    }
+
+    /** 单账号补签只更新该账号的一条记录，不覆盖今天其它账号的批量结果。 */
+    internal fun mergeResult(existing: List<PerAccount>, single: PerAccount): List<PerAccount> =
+        if (existing.any { it.uid == single.uid }) {
+            existing.map { if (it.uid == single.uid) single else it }
+        } else existing + single
+
+    /** 查签到状态；偶发 9074 时等待后重查一次（业务码=9074 才算频率限制，不把网络错误当限流）。 */
+    private fun fetchCheckinWithRetry(
+        token: String,
+        uid: String,
+        region: TraeRegion,
+    ): TraeUpstream.CheckinLookup {
+        var lookup = TraeUpstream.fetchCheckinLookup(token, uid, region)
+        if (lookup.status == null && lookup.code == 9074) {
+            Log.w(TAG, "账号 $uid 查询签到状态返回 9074，等待 ${CHECKIN_9074_RETRY_DELAY_MS}ms 重试")
+            Thread.sleep(CHECKIN_9074_RETRY_DELAY_MS)
+            lookup = TraeUpstream.fetchCheckinLookup(token, uid, region)
+        }
+        return lookup
+    }
+
+    /** 执行 claim；偶发 9074 时等待后只重试一次。 */
+    private fun claimWithRetry(token: String, uid: String, region: TraeRegion): Int? {
+        var code = TraeUpstream.claimCheckin(token, uid, region)
+        if (code == 9074) {
+            Log.w(TAG, "账号 $uid 签到返回 9074，等待 ${CHECKIN_9074_RETRY_DELAY_MS}ms 重试")
+            Thread.sleep(CHECKIN_9074_RETRY_DELAY_MS)
+            code = TraeUpstream.claimCheckin(token, uid, region)
+        }
+        return code
     }
 
     /** 对单个账号执行完整签到流程。失败不抛 —— 一人失败不拖垮整批。 */
@@ -267,12 +303,19 @@ object BatchCheckin {
             // 先查状态再决定发不发 claim（照抄单账号路径的纪律）
             // fetchCheckin 也会因上游业务失败（code!=0，如 token 失效回 1001）返回 null，
             // 所以这里的 null 不只是"网络不通" —— 文案把登录失效也说出来，别让用户以为是网断了。
-            val before = TraeUpstream.fetchCheckin(token, meta.uid, reg)
-                ?: return PerAccount(meta.uid, name, "fail", -1, "拉取签到状态失败（网络/上游异常，或登录已失效需重新登录）")
-            if (before.checkedIn) return PerAccount(meta.uid, name, "already", before.credits, "")
+            val beforeLookup = fetchCheckinWithRetry(token, meta.uid, reg)
+            val before = beforeLookup.status
+                ?: return PerAccount(meta.uid, name, "fail", -1,
+                    if (beforeLookup.code == 1001) "登录已失效，请重新登录"
+                    else "拉取签到状态失败（网络/上游异常，或登录已失效需重新登录）")
+            if (before.checkedIn) {
+                Log.i(TAG, "账号 ${meta.uid} 今日已签到，跳过 claim")
+                return PerAccount(meta.uid, name, "already", before.credits, "")
+            }
             if (!before.enable) return PerAccount(meta.uid, name, "disabled", -1, "该账号未开放签到")
-            val code = TraeUpstream.claimCheckin(token, meta.uid, reg)
-            val after = TraeUpstream.fetchCheckin(token, meta.uid, reg)
+            Log.i(TAG, "账号 ${meta.uid} 今日未签到，开始 claim")
+            val code = claimWithRetry(token, meta.uid, reg)
+            val after = fetchCheckinWithRetry(token, meta.uid, reg).status
             when {
                 TraeUpstream.checkinSucceeded(before, after, code) ->
                     PerAccount(meta.uid, name, "ok", after!!.credits, "")
@@ -280,7 +323,8 @@ object BatchCheckin {
                     // 状态已是已签但合取判据没过（如 code 异常但跃迁已发生）：按已签归档，不报错
                     PerAccount(meta.uid, name, "already", after.credits, "")
                 code == null -> PerAccount(meta.uid, name, "fail", -1, "网络不通，签到请求未送达")
-                code == 9074 -> PerAccount(meta.uid, name, "fail", -1, "上游判定操作过于频繁（9074），请稍后手动重试")
+                code == 9074 -> PerAccount(meta.uid, name, "fail", -1,
+                    "上游判定操作过于频繁（9074），已自动重试一次，请稍后重试")
                 else -> PerAccount(meta.uid, name, "fail", -1, "签到未生效（code=$code）")
             }
         } catch (e: Exception) {
@@ -456,6 +500,17 @@ object BatchCheckin {
             }
         } catch (e: Exception) { throw IllegalStateException("自检失败：批量结果序列化异常 ${e.message}") }
         check(back == src) { "自检失败：批量结果往返不一致" }
+
+        // 单账号补签必须合并进已有结果，不能覆盖同一天其它账号的批量结果
+        val merged = mergeResult(src, PerAccount("1234567890123456789", "乙", "ok", 100, ""))
+        check(merged.size == 2 && merged[0].uid == "1234567890123456" &&
+            merged[1].status == "ok" && merged[1].credits == 100L) {
+            "自检失败：单账号结果应按 uid 合并、保留其它账号"
+        }
+        val replaced = mergeResult(src, PerAccount("1234567890123456", "甲", "already", 150, ""))
+        check(replaced.size == 2 && replaced[0].status == "already" && replaced[1].uid == "1234567890123456789") {
+            "自检失败：同 uid 的单账号补签应替换原记录而非重复追加"
+        }
 
         // 状态文案必须覆盖全部五种 status（漏了会显示原文 status 码给用户）
         listOf("ok", "already", "disabled", "unsupported", "fail").forEach { s ->

@@ -10,9 +10,133 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
+
+/**
+ * 单次客户端请求共享的传输尝试预算（P1-2）。
+ * LocalFakeServer 每个客户端请求新建一个 [CancelSignal]，换号重试复用同一个 → 初始请求、
+ * 传输重试、function 候选切换、agent-v3 回落与换号首次尝试全部共享这 3 次出站 HTTP 上限。
+ */
+internal class RequestBudget {
+    companion object {
+        const val MAX_ATTEMPTS = 3
+        private const val RETRY_FIRST_MS = 400L
+        private const val RETRY_SECOND_MS = 1200L
+        private const val JITTER_MAX_MS = 200L
+    }
+
+    private var attempts = 0
+    private var retries = 0
+    private var session = ""
+
+    /** 最近一次失败（预算耗尽后的换号入口直接补这个错误）。 */
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    val remaining: Int get() = synchronized(this) { (MAX_ATTEMPTS - attempts).coerceAtLeast(0) }
+    val transportRetries: Int get() = synchronized(this) { retries }
+
+    /** 每个客户端请求只生成一次 session_id（客户端显式给了就用客户端的），跨直连/agent-v3/重试/换号保持。 */
+    fun sessionId(explicit: String = ""): String = synchronized(this) {
+        if (session.isEmpty()) session = explicit.ifBlank { java.util.UUID.randomUUID().toString() }
+        session
+    }
+
+    /** 尝试一次出站 HTTP：预算不足返回 false（不得再发起请求）。 */
+    fun tryConsume(): Boolean = synchronized(this) {
+        if (attempts >= MAX_ATTEMPTS) false else { attempts++; true }
+    }
+
+    fun recordFailure(err: String) {
+        if (err.isNotBlank()) lastError = err
+    }
+
+    /** 请求级退避档位：第一次重试 400ms、第二次 1200ms，各加 0–200ms jitter。 */
+    fun nextRetryDelayMs(
+        jitterMs: Long = ThreadLocalRandom.current().nextLong(0L, JITTER_MAX_MS + 1),
+    ): Long = synchronized(this) {
+        val base = if (retries == 0) RETRY_FIRST_MS else RETRY_SECOND_MS
+        retries++
+        base + jitterMs.coerceIn(0L, JITTER_MAX_MS)
+    }
+}
+
+/** 一次出站传输尝试：共享请求级 session_id，并记录首个完整 SSE 事件是否已到达。 */
+internal class Attempt(val sessionId: String) {
+    @Volatile
+    var firstEvent: Boolean = false
+        private set
+
+    fun onFirstEvent() { firstEvent = true }
+}
+
+/**
+ * 首事件看门狗：从发请求开始计时，到首个完整 SSE 事件（含排队/agent_identity）为止；
+ * 超时调用 [onTimeout] 取消本次 Call。daemon 线程 + CountDownLatch，首事件或 finally disarm
+ * 立即退出，不留下长期定时器。
+ */
+internal class FirstEventWatchdog(
+    timeoutMs: Long,
+    private val onTimeout: () -> Unit,
+) {
+    private val latch = CountDownLatch(1)
+    private val fired = AtomicBoolean(false)
+
+    init {
+        thread(name = "first-event-watchdog", isDaemon = true) {
+            try {
+                if (!latch.await(timeoutMs.coerceAtLeast(0), TimeUnit.MILLISECONDS) &&
+                    fired.compareAndSet(false, true)) {
+                    onTimeout()
+                }
+            } catch (_: InterruptedException) { }
+        }
+    }
+
+    val timedOut: Boolean get() = fired.get()
+    fun firstEvent() { latch.countDown() }
+    fun disarm() { latch.countDown() }
+}
+
+/** 看门狗超时（首事件前）统一映射为 silent；取消优先，首事件后保持原错误。 */
+internal fun mapSilentError(
+    err: String?,
+    timedOut: Boolean,
+    firstEvent: Boolean,
+    cancelled: Boolean,
+    silent: String,
+): String? = when {
+    err == null -> null
+    cancelled -> "cancelled"
+    timedOut && !firstEvent -> silent
+    else -> err
+}
+
+private val IO_EXCEPTION_NAMES = setOf(
+    "IOException", "InterruptedIOException", "SocketTimeoutException", "ConnectException",
+    "UnknownHostException", "SocketException", "SSLException", "SSLHandshakeException",
+    "SSLPeerUnverifiedException", "EOFException", "ProtocolException", "StreamResetException",
+)
+
+/** P1-2 可重试的传输失败：仅连接/IO 异常、HTTP 502/503/504、首事件前静默/中断。 */
+internal fun isRetryableTransportError(err: String?): Boolean {
+    if (err == null) return false
+    return when (err) {
+        "solo:http:502", "solo:http:503", "solo:http:504",
+        "agent:http:502", "agent:http:503", "agent:http:504",
+        "solo:silent", "agent:silent",
+        "interrupted", "agent:interrupted",
+        -> true
+        else -> (err.startsWith("solo:exception:") || err.startsWith("agent:exception:")) &&
+            err.substringAfterLast(':') in IO_EXCEPTION_NAMES
+    }
+}
 
 /**
  * 上游请求取消信号：客户端断开/取消对话时调用 [cancel]，
@@ -24,6 +148,10 @@ class CancelSignal {
     var isCancelled: Boolean = false
         private set
     private val calls = ArrayList<okhttp3.Call>()
+    private val cancelLatch = CountDownLatch(1)
+
+    /** 本次客户端请求共享的传输尝试预算（随请求生命周期走，换号复用同一个 CancelSignal）。 */
+    internal val requestBudget = RequestBudget()
 
     fun register(call: okhttp3.Call) {
         val cancelNow = synchronized(this) {
@@ -44,7 +172,22 @@ class CancelSignal {
                 ArrayList(calls).also { calls.clear() }
             }
         }
+        cancelLatch.countDown()
         for (c in pending) runCatching { c.cancel() }
+    }
+
+    /**
+     * 等待 [timeoutMs] 或直到 [cancel] 被调用。返回 true = 已取消/线程被中断（退避必须立即停止），
+     * false = 正常等满。用于 P1-2 传输退避等待，点「停止」不用等满 400/1200ms。
+     */
+    fun awaitCancelled(timeoutMs: Long): Boolean {
+        val stopped = try {
+            cancelLatch.await(timeoutMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            true
+        }
+        return stopped || isCancelled
     }
 }
 
@@ -133,16 +276,19 @@ internal class AccountGate {
  * Trae 上游公共层：请求体校验/改写（[prepareBody]）、模型表（[fetchModels]）、
  * 额度/签到（ug 系列）、OpenAI 流内错误帧（[errorFrame]）。
  *
- * 聊天转发：CN/SG 统一走直连 `llm_utils_chat`（单 POST，实测 1.0~1.5s、prompt ~35 token），
- * 不再回落 remote/v1 云端沙箱；remote/v1 仅保留模型目录 [EP_CATALOG] 读取。
- * ⚠️ 直连必须带 `X-Device-Id`（见 [solo]）：缺它上游一律 4011，2026-12-10 曾因此被
- * 误判成"端点被服务端废弃"而整体迁到新协议。
+ * 聊天转发：CN/SG 先走直连 `llm_utils_chat`；仅 CN 个人账号在零 choices 的 4011 后可尝试一次
+ * agent-v3 create_agent_task。绝不回落 remote/v1 云端沙箱；remote/v1 仅保留模型目录 [EP_CATALOG] 读取。
+ * ⚠️ 直连必须带 `X-Device-Id`（见 [solo]）：缺它或形状非法是已确认的 4011 诱因，
+ * 但合法身份也可能因账号状态、并发或时间窗等原因收到 4011，不能当作充分保证。
  * 注意：traeToken 绝不落日志/源码/Git。
  */
 object TraeUpstream {
 
     /** 日志 tag（任务书要求用 `TraeUpstream:*`；**只打模型名，绝不打 token**）。 */
     private const val TAG = "TraeUpstream"
+
+    /** 首事件（首个完整 SSE 事件，含排队/agent_identity）静默阈值（P1-2）；t3 记录各模型耗时后再校准。 */
+    internal const val FIRST_EVENT_TIMEOUT_MS = 15_000L
 
     // host 随区域变化，统一从 TraeRegion 取（见该文件；国内版为已实测值）。
     //
@@ -165,7 +311,7 @@ object TraeUpstream {
      * 详细表只用来补倍率/会员/促销标签（见 [fetchModels]）。
      */
     const val EP_CATALOG = "/api/remote/v1/models"
-    /** 直连聊天端点（CN/SG 单 POST）。**必须带 `X-Device-Id`**，否则上游恒回 4011（见 [solo]）。 */
+    /** 直连聊天端点（CN/SG 单 POST）。必须带保守形状的 `X-Device-Id`（见 [solo]）。 */
     const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
@@ -206,17 +352,55 @@ object TraeUpstream {
     /** 官方客户端「内置模型」用的 function：24 个模型全在这一组（远端名录与详细表都是）。 */
     const val AGENT_FUNCTION = "solo_agent"
 
-    /**
-     * 请求没带 model 时用的默认模型。
-     *
-     * 用 DeepSeek-V4-Flash：**积分便宜**，且用户明确要求"别默认用贵的模型"
-     * （默认值会被所有没指定模型的客户端共用，选贵的一天就能烧掉大量积分）。
-     * 想用更强的模型由客户端在请求里显式指定，不在这里替用户决定。
-     */
-    const val DEFAULT_MODE = "DeepSeek-V4-Flash"
-
     /** 合法模型 id 形状（上游 `config_name` 就是这套字符集，含 `o4-mini` 这类名字）。 */
     private val MODEL_ID_RE = Regex("^[A-Za-z0-9._-]{1,64}$")
+
+    /** [resolveModel] 的结果：Ok = 当前目录内的合法 id；Rejected = 本地 400，不得转发上游。 */
+    sealed class ModelResolution {
+        data class Ok(val model: String) : ModelResolution()
+        data class Rejected(val code: String, val message: String) : ModelResolution()
+    }
+
+    /**
+     * 解析客户端请求里的 `model`（0.4.81）。纯函数，只读传入的 [catalog]（默认当前模型目录，
+     * 不内置静态兜底表）：
+     *  - 目录为空（或没有非空 id）→ 拒绝 `model_catalog_not_ready`（fail-closed，不拿任何模型打上游）；
+     *  - 缺失/空白 → 回落目录内第一个 `member_only != true` 的条目，没有则目录第一条；
+     *  - 形状非法（不匹配 [MODEL_ID_RE]）→ 拒绝 `invalid_model`，不再回落成另一个模型；
+     *  - 形状合法但不在目录 `id` 列表（精确匹配、区分大小写）→ 拒绝 `model_not_found`：
+     *    显式请求未知模型时静默换模型会误导客户端与用量，还会让上游回 4011/4001 触发 10 分钟冷却。
+     */
+    internal fun resolveModel(requested: String, catalog: JSONArray = ModelsRepo.current()): ModelResolution {
+        val ids = ArrayList<String>()
+        var first: String? = null
+        var free: String? = null
+        for (i in 0 until catalog.length()) {
+            val m = catalog.optJSONObject(i) ?: continue
+            val id = m.optString("id", "")
+            if (id.isBlank()) continue
+            ids.add(id)
+            if (first == null) first = id
+            if (free == null && !m.optBoolean("member_only", false)) free = id
+        }
+        if (ids.isEmpty()) {
+            return ModelResolution.Rejected(
+                "model_catalog_not_ready",
+                "模型目录尚未加载，请先在 App「模型」页刷新模型目录后重试",
+            )
+        }
+        val model = requested.trim()
+        if (model.isEmpty()) return ModelResolution.Ok(free ?: first!!)
+        if (!MODEL_ID_RE.matches(model)) {
+            return ModelResolution.Rejected("invalid_model", "模型名非法：${model.take(40)}")
+        }
+        if (model !in ids) {
+            return ModelResolution.Rejected(
+                "model_not_found",
+                "模型不存在或不在当前模型目录：$model（当前目录 ${ids.size} 个，请从 /v1/models 选择）",
+            )
+        }
+        return ModelResolution.Ok(model)
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -266,17 +450,14 @@ object TraeUpstream {
             }
         }
 
-        var model = raw.optString("model", "").trim()
-        if (model.isEmpty()) model = DEFAULT_MODE
+        val model = raw.optString("model", "").trim()
         // **模型名是信任边界**：它来自客户端请求体，会被原样写进 `config_name`/`model` 后
-        // POST 到上游。不校验的话，`"model":"a\" ,\"x\":\"…"` 这类值能直接篡改出站 JSON 结构，
-        // 控制字符还能污染日志。上游模型名本来就是 `[A-Za-z0-9._-]` 形状（见 ModelsRepo 的 id），
-        // 所以按形状收紧，不合法就直接回落默认模型而不是把垃圾发出去。
+        // POST 到上游。调用方（LocalFakeServer）已先经 [resolveModel] 把 model 解析为当前目录内
+        // 的 id 并本地拒绝非法/未知值；这里保留形状断言作最后一道防御，绝不回落到任何默认模型。
+        // 自检也要走这条路径（否则断言测的不是真代码），quiet 时不打日志。
         if (!MODEL_ID_RE.matches(model)) {
-            // 自检也要走这条路径（否则断言测的不是真代码），但它每次启动都会跑一次，
-            // 打 W 级日志会在「服务日志」面板留下一条"模型名非法"——用户会以为配置坏了。
-            if (!quiet) android.util.Log.w(TAG, "模型名非法，回落默认: ${model.take(40)}")
-            model = DEFAULT_MODE
+            if (!quiet) android.util.Log.w(TAG, "模型名非法: ${model.take(40)}")
+            throw IllegalArgumentException("模型名非法：${model.take(40)}")
         }
         raw.put("config_name", model)
         raw.put("model", model)
@@ -343,12 +524,11 @@ object TraeUpstream {
         // 缺这个头时上游会接受连接却不返回任何数据（聊天请求挂死）。
         if (uid.isNotBlank()) {
             b.header("X-Uid", uid)
-            // ⚠️ **缺 `X-Device-Id` 上游一律 4011**（2026-12-11 实测：老代码的聊天头就是漏了它，
-            // 整条直连通道因此被当成"被限流"。2026-12-10 的注释：缺它曾被迫回落到已删除的 remote/v1）
-            // 形状只有一条硬规则：**纯数字且数值 < 2^52**（2^52 起 4011，32 位 hex 也 4011；
-            // 与"是否注册过"无关 —— 官方客户端那个 16 位号能通只是因为它 < 2^52）。
-            // [deviceIdFor] 恒 15 位（最大 ~1e15）永远安全，且每个账号各自一个、不互撞。
-            b.header("X-Device-Id", deviceIdFor(uid))
+            // 缺失/非法设备号是已确认的 4011 诱因；合法号只排除这一类病因，不保证免除其它 4011。
+            // 本地生成域保守取 <= 2^52-2；这是本地策略，不宣称上游精确阈值就在这里。
+            val deviceId = deviceIdFor(uid)
+            check(isConservativeDeviceId(deviceId)) { "派生的 X-Device-Id 超出本地保守生成域" }
+            b.header("X-Device-Id", deviceId)
         }
         return b
             .header("X-App-Id", APP_ID)
@@ -426,7 +606,17 @@ object TraeUpstream {
         return out.toByteArray().copyOf(nbytes)
     }
 
-    /** `x-device-id`：15 位纯数字（**不是** hex —— 格式错了上游不认这套设备身份）。 */
+    /** 本地保守生成域上限：2^52-2。只是本地策略，不是上游精确边界。 */
+    private const val MAX_GENERATED_DEVICE_ID = 4_503_599_627_370_494L
+
+    /** 十进制且 <= 2^52-2；拼聊天头与自检共用，避免两处口径漂移。 */
+    internal fun isConservativeDeviceId(value: String): Boolean {
+        if (value.isEmpty() || value.any { it !in '0'..'9' }) return false
+        val number = value.toLongOrNull() ?: return false
+        return number <= MAX_GENERATED_DEVICE_ID
+    }
+
+    /** `x-device-id`：既有 uid 的 15 位派生算法保持不变，不迁移既有设备身份。 */
     internal fun deviceIdFor(uid: String): String {
         val bs = seededStream(uid, "devid", 16)
         val sb = StringBuilder(15)
@@ -555,12 +745,19 @@ object TraeUpstream {
      */
     data class CheckinStatus(val checkedIn: Boolean, val credits: Long, val enable: Boolean)
 
-    fun fetchCheckin(tok: String, uid: String, region: TraeRegion = TraeRegion.current): CheckinStatus? {
-        val reg = region   // 同 fetchUsage：批量按账号传，缺省沿用全局
-        if (!reg.canQueryQuota) return null
-        val root = ug(tok, reg.ugHost + EP_CHECKIN_STATUS, uid, reg) ?: return null
-        return parseCheckin(root)
+    /** 查签到状态的原始结果：status=null 时由 code 区分网络失败（null）与业务拒绝（如 9074/1001）。 */
+    data class CheckinLookup(val status: CheckinStatus?, val code: Int?)
+
+    internal fun fetchCheckinLookup(tok: String, uid: String, region: TraeRegion = TraeRegion.current): CheckinLookup {
+        val reg = region
+        if (!reg.canQueryQuota) return CheckinLookup(null, null)
+        val root = ug(tok, reg.ugHost + EP_CHECKIN_STATUS, uid, reg)
+            ?: return CheckinLookup(null, null)
+        return CheckinLookup(parseCheckin(root), root.optInt("code", 0))
     }
+
+    fun fetchCheckin(tok: String, uid: String, region: TraeRegion = TraeRegion.current): CheckinStatus? =
+        fetchCheckinLookup(tok, uid, region).status
 
     /**
      * 执行签到（`checkin_credits/claim`）。返回业务 code，网络失败返回 null。
@@ -946,6 +1143,18 @@ object TraeUpstream {
             sig.register(late)
             check(late.isCanceled()) { "自检失败：cancel 之后注册的 Call 也必须立即取消" }
             sig.unregister(first)
+            // 退避等待可被 cancel 立即唤醒；未取消时正常等满返回 false
+            val quiet = CancelSignal()
+            check(!quiet.awaitCancelled(10L)) { "自检失败：未取消的退避等待应超时返回 false" }
+            val waking = CancelSignal()
+            val waker = thread(name = "cancel-wake-selfcheck") { Thread.sleep(20); waking.cancel() }
+            val waitStart = System.nanoTime()
+            check(waking.awaitCancelled(2_000L)) { "自检失败：cancel 必须唤醒退避等待" }
+            check(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - waitStart) < 1_000L) {
+                "自检失败：cancel 后等待必须立即返回"
+            }
+            waker.join()
+            check(waking.awaitCancelled(0L)) { "自检失败：已取消的信号应立即返回 true" }
         }
 
         // 流内错误帧必须是 OpenAI 形状（`data: {"error":…}` + `[DONE]`），不能是
@@ -1063,18 +1272,31 @@ object TraeUpstream {
                 marketUserIdFor(other) != mkt) { "自检失败：换 uid 后三个标识都必须变" }
         }
 
-        // **4011 回归钉**（2026-12-11 实测）：旧直连的聊天头必须带 `X-Device-Id`，且纯数字、
-        // 数值 < 2^52 —— 缺头、或 ≥ 2^52 / 32 位 hex，上游一律回 4011「rate limit」。
-        // 当初就是漏了这个头，整条 CN 直连通道被误判成"端点被服务端废弃"。派生号恒 15 位，永远安全。
+        // 设备头回归钉：非法形状是已确认的 4011 诱因；这里只钉本地保守生成域，
+        // 不把 2^52-2 说成已实测的上游精确阈值，也不宣称合法身份能彻底避免 4011。
         run {
             val uid = "1234567890123456"
             val probe = Request.Builder().url("https://example.invalid/")
                 .solo("t", stream = true, uid = uid, region = TraeRegion.CN).build()
             check(probe.header("X-Device-Id") == deviceIdFor(uid)) {
-                "自检失败：聊天头缺 X-Device-Id（上游会恒回 4011）"
+                "自检失败：聊天头缺 X-Device-Id"
             }
-            check(deviceIdFor(uid).toLong() < 4503599627370496L) {
-                "自检失败：device_id 必须 < 2^52，否则上游 4011"
+            check(isConservativeDeviceId(deviceIdFor(uid))) {
+                "自检失败：既有派生 device_id 必须留在本地保守生成域"
+            }
+            check(isConservativeDeviceId("4503599627370494")) {
+                "自检失败：2^52-2 应进入本地保守生成域"
+            }
+            check(!isConservativeDeviceId("4503599627370495")) {
+                "自检失败：2^52-1 不应进入本地保守生成域"
+            }
+            check(!isConservativeDeviceId("0123456789abcdef")) {
+                "自检失败：hex 不是保守十进制设备号"
+            }
+            val noUid = Request.Builder().url("https://example.invalid/")
+                .solo("t", stream = true, uid = "", region = TraeRegion.CN).build()
+            check(noUid.header("X-Uid") == null && noUid.header("X-Device-Id") == null) {
+                "自检失败：空 uid 必须同时省略 X-Uid 与 X-Device-Id"
             }
         }
 
@@ -1204,6 +1426,28 @@ object TraeUpstream {
             check(soloErrorCode("solo:4011") == "rate_limit" && !isWrongFunctionError("solo:1005")) {
                 "自检失败：4011 应映射限流，1005 不应触发 function 重试"
             }
+            val http4011 = failureLogFields(
+                TraeRegion.CN, "u1", "m1", 1, "solo:http:4011", false, null, 25,
+            )
+            val sse4011 = failureLogFields(
+                TraeRegion.SG, "u2", "m2", 2, "solo:4011", true, 18, 30,
+            )
+            check(http4011.contains("region=CN") && http4011.contains("uid=u1") &&
+                http4011.contains("model=m1") && http4011.contains("attempt=1") &&
+                http4011.contains("channel=HTTP") && http4011.contains("code=4011") &&
+                http4011.contains("choices=false") && http4011.contains("cooldownDecision=COOLDOWN") &&
+                http4011.contains("firstByteMs=-1") && http4011.contains("totalMs=25")) {
+                "自检失败：HTTP 4011 日志缺少判因字段：$http4011"
+            }
+            check(sse4011.contains("region=SG") && sse4011.contains("channel=SSE") &&
+                sse4011.contains("code=4011") && sse4011.contains("choices=true") &&
+                sse4011.contains("firstByteMs=18")) {
+                "自检失败：SSE 4011 日志没有与 HTTP 4011 区分：$sse4011"
+            }
+            check(listOf("token=", "refreshToken", "prompt=", "DeviceProof", "deviceId=")
+                .none { it in http4011 || it in sse4011 }) {
+                "自检失败：4011 日志白名单不应包含凭证、prompt 或设备私密材料"
+            }
             check(isWrongFunctionError("solo:4001") && isWrongFunctionError("solo:4023")) {
                 "自检失败：4001/4023 应视为 function 不匹配"
             }
@@ -1274,19 +1518,69 @@ object TraeUpstream {
         check(!checkinSucceeded(null, null, 0)) { "自检失败：查不到状态不许报成功" }
         check(!checkinSucceeded(fresh, null, 0)) { "自检失败：重查失败不许报成功" }
 
-        // 模型名信任边界：合法名原样透传，非法名（JSON 注入/控制字符/超长/空）回落默认。
+        // 模型名信任边界：合法名原样透传；非法名（JSON 注入/控制字符/超长）本地拒绝。
         // 这钉的是"客户端不能靠 model 字段篡改出站 JSON"。
         check(MODEL_ID_RE.matches("DeepSeek-V4-Flash")) { "自检失败：正常模型名被判非法" }
         check(MODEL_ID_RE.matches("glm-5.3")) { "自检失败：带点的模型名被判非法" }
         check(MODEL_ID_RE.matches("o4-mini")) { "自检失败：带连字符的模型名被判非法" }
         check(!MODEL_ID_RE.matches("a\",\"x\":\"1")) { "自检失败：注入型 model 必须被拒" }
         check(!MODEL_ID_RE.matches("a\nb")) { "自检失败：含换行的 model 必须被拒" }
-        check(!MODEL_ID_RE.matches("")) { "自检失败：空 model 必须被拒（走默认回落）" }
+        check(!MODEL_ID_RE.matches("")) { "自检失败：空 model 形状必须被判非法" }
         check(!MODEL_ID_RE.matches("a".repeat(65))) { "自检失败：超长 model 必须被拒" }
-        // 真跑一遍查表路径：非法名必须真的变成默认模型，而不只是正则判负。
-        val ghost = prepareBody(JSONObject().put("model", "bad\"name").put("messages", JSONArray()), quiet = true)
-        check(ghost.getString("config_name") == DEFAULT_MODE) { "自检失败：非法 model 未回落到默认" }
-        check(ghost.getString("model") == DEFAULT_MODE) { "自检失败：非法 model 未同步回落到默认" }
+        // 模型解析（0.4.81）：目录已加载时缺失回落目录内可用项；非法/未知/空目录本地拒绝。
+        // 夹具 25 项、不含旧默认 DeepSeek-V4-Flash（它在目录外，送上游会撞 4011/4001）。
+        run {
+            val catalog = JSONArray()
+                .put(JSONObject().put("id", "vip-only").put("member_only", true))
+                .put(JSONObject().put("id", "doubao-seed-2.2-turbo").put("member_only", false))
+            for (i in 2 until 25) catalog.put(JSONObject().put("id", "model-$i"))
+            check(catalog.length() == 25 && !catalog.toString().contains("DeepSeek-V4-Flash")) {
+                "自检前提失败：模型目录夹具应为 25 项且不含旧默认模型"
+            }
+            check(resolveModel("", catalog) == ModelResolution.Ok("doubao-seed-2.2-turbo")) {
+                "自检失败：空白 model 应回落目录内非会员首项"
+            }
+            check(resolveModel("   ", catalog) == ModelResolution.Ok("doubao-seed-2.2-turbo")) {
+                "自检失败：纯空格 model 应回落目录内非会员首项"
+            }
+            check(resolveModel("model-7", catalog) == ModelResolution.Ok("model-7")) {
+                "自检失败：目录内合法 model 应原样通过"
+            }
+            val allVip = JSONArray().put(JSONObject().put("id", "vip-a").put("member_only", true))
+            check(resolveModel("", allVip) == ModelResolution.Ok("vip-a")) {
+                "自检失败：全会员目录应回落目录第一条"
+            }
+            val bad = resolveModel("bad\"name", catalog)
+            check(bad is ModelResolution.Rejected && bad.code == "invalid_model" &&
+                bad.message == "模型名非法：bad\"name") {
+                "自检失败：非法形状 model 应本地拒绝 invalid_model，得到 $bad"
+            }
+            val unknown = resolveModel("no-such-model-xyz", catalog)
+            check(unknown is ModelResolution.Rejected && unknown.code == "model_not_found" &&
+                unknown.message.contains("no-such-model-xyz") &&
+                unknown.message.contains("当前目录 25 个")) {
+                "自检失败：目录外 model 应本地拒绝 model_not_found，得到 $unknown"
+            }
+            check(resolveModel("MODEL-7", catalog) is ModelResolution.Rejected) {
+                "自检失败：目录 id 匹配必须区分大小写"
+            }
+            val emptyCatalog = resolveModel("glm-5.3", JSONArray())
+            check(emptyCatalog is ModelResolution.Rejected && emptyCatalog.code == "model_catalog_not_ready") {
+                "自检失败：空目录必须本地拒绝 model_catalog_not_ready，得到 $emptyCatalog"
+            }
+            val blankIds = resolveModel("glm-5.3", JSONArray().put(JSONObject().put("id", "  ")))
+            check(blankIds is ModelResolution.Rejected && blankIds.code == "model_catalog_not_ready") {
+                "自检失败：无非空 id 的目录也应按空目录拒绝"
+            }
+            // 真跑一遍查表路径：解析后的目录 id 原样写入 config_name/model；非法形状直接抛异常、不回落。
+            val body = prepareBody(JSONObject().put("model", "model-7").put("messages", JSONArray()), quiet = true)
+            check(body.getString("config_name") == "model-7" && body.getString("model") == "model-7") {
+                "自检失败：prepareBody 应保留解析后的目录 id"
+            }
+            check(runCatching {
+                prepareBody(JSONObject().put("model", "bad\"name").put("messages", JSONArray()), quiet = true)
+            }.isFailure) { "自检失败：prepareBody 必须拒绝非法 model，不得回落默认" }
+        }
 
         // 排队提示的生命周期：入队回调一次，开始出正文（离开队列）就应回调 onQueueEnd，
         // 且整条流里只回调一次 —— 否则排队弹窗会在正文输出期间每 20 秒继续误弹。
@@ -1374,6 +1668,9 @@ object TraeUpstream {
                 "自检失败：本地排队超时应返回中文提示"
             }
         }
+        TraeAgentV3Upstream.selfCheck()
+        agentV3RoutingSelfCheck()
+        transportRetrySelfCheck()
     }
 
     /** 同一账号（按 host + uid 区分）本地并发闸门；不同账号互不阻塞。 */
@@ -1394,9 +1691,9 @@ object TraeUpstream {
      * 转发到 Trae 并流式转换。每产生一块要写给客户端的内容就调用 [out]（已是完整 `data: ...\n\n`）。
      * 流转结束后（成功/出错）调用 [onResult]：参数为 最终 usage（可能 null）与 错误类型（null=成功）。
      *
-     * CN/SG 都只走直连 `llm_utils_chat`，不再回落 remote/v1 云端沙箱。直连未吐正文前若流内报
-     * `4001/4023`（function 与模型不匹配），按候选 function 再试一次；其它错误或两次都失败则
-     * 直接给客户端中文错误帧（1005 = 套餐不支持、4011/3004/4017 = 限流、4008 = 额度用完）。
+     * 直连未吐正文前若流内报 `4001/4023`（function 与模型不匹配），按候选 function 再试一次。
+     * 仅 CN 个人账号最终零 choices 的 4011 可换 agent-v3 一次；其它错误仍直接给客户端中文错误帧。
+     * agent-v3 完整成功后按 host+uid 内存优先 1 小时，不持久化，也不恢复 remote/v1 云端沙箱。
      *
      * 本地按账号排队：名额覆盖整个 chatStream（含候选 function 重试），拿不到名额最多等 60 秒，
      * 等待可被 [cancel] 打断；超时给中文错误帧，不向客户端暴露半截内容。
@@ -1422,75 +1719,686 @@ object TraeUpstream {
         concurrencyLimit: Int = 1,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
+        chatStreamWithTransports(
+            prepared, traeToken, uid, region, out, cancel, onQueue, onQueueEnd, concurrencyLimit,
+            direct = { fn, attempt, directOut, endQueue, result ->
+                soloChat(prepared, traeToken, uid, region, fn, directOut, onQueue, endQueue, cancel, attempt, result)
+            },
+            agent = { attempt, agentOut, result ->
+                TraeAgentV3Upstream.chat(prepared, traeToken, uid, client, agentOut, cancel, result, attempt)
+            },
+            onResult = onResult,
+        )
+    }
+
+    /** 传输可替换，编排仍走真实 AccountGate/cancel/choices 状态；自检因此无需网络。 */
+    private fun chatStreamWithTransports(
+        prepared: JSONObject,
+        traeToken: String,
+        uid: String,
+        region: TraeRegion,
+        out: (String) -> Unit,
+        cancel: CancelSignal?,
+        onQueue: (Int) -> Unit,
+        onQueueEnd: () -> Unit,
+        concurrencyLimit: Int,
+        direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+        agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+        quiet: Boolean = false,
+        wait: ((Long) -> Boolean)? = null,
+        onResult: (JSONObject?, String?) -> Unit,
+    ) {
+        val budget = cancel?.requestBudget ?: RequestBudget()
+        if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+        if (budget.remaining <= 0) {
+            // 预算已用尽（典型：LocalFakeServer 换号入口）：0 上游调用，直接补最后一次错误的终态帧。
+            val last = budget.lastError ?: "interrupted"
+            out(errorFrame(soloErrorMessage(last), soloErrorCode(last)))
+            onResult(null, last)
+            return
+        }
+        val sessionId = budget.sessionId(prepared.optString("session_id", "").trim())
         val gate = queueGates.computeIfAbsent(accountKey(region, uid)) { AccountGate() }
         val limit = concurrencyLimit.coerceAtLeast(1)
         val queueStart = System.nanoTime()
-        if (!gate.hasIdleSlot(limit)) {
+        if (!quiet && !gate.hasIdleSlot(limit)) {
             android.util.Log.i(TAG, "本地账号并发已满（上限 $limit），开始排队（最多 ${QUEUE_WAIT_MS / 1000}s）")
         }
         when (gate.acquire(limit, cancel, QUEUE_WAIT_MS)) {
             AccountGate.Result.CANCELLED -> { onResult(null, "cancelled"); return }
             AccountGate.Result.TIMEOUT -> {
-                android.util.Log.w(TAG, "本地排队超时（${QUEUE_WAIT_MS / 1000}s，并发上限 $limit）")
+                if (!quiet) android.util.Log.w(TAG, "本地排队超时（${QUEUE_WAIT_MS / 1000}s，并发上限 $limit）")
                 out(errorFrame(soloErrorMessage("local_queue_timeout"), "local_queue_timeout"))
                 onResult(null, "local_queue_timeout")
                 return
             }
             AccountGate.Result.OK -> {
                 val waitedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - queueStart)
-                if (waitedMs >= 50) android.util.Log.i(TAG, "本地排队结束，等待 ${waitedMs}ms 后获得名额（上限 $limit）")
+                if (!quiet && waitedMs >= 50) android.util.Log.i(TAG, "本地排队结束，等待 ${waitedMs}ms 后获得名额（上限 $limit）")
             }
         }
         try {
             var emitted = false
             var usage: JSONObject? = null
             var err: String? = null
-            val modelFn = functionOf(ModelsRepo.current(), prepared.optString("config_name"))
-            val candidates = soloFunctionCandidates(region, modelFn)
-            for ((idx, fn) in candidates.withIndex()) {
-                var attemptUsage: JSONObject? = null
-                var attemptErr: String? = null
-                var settled = false
-                var queueEnded = false
-                val endAttemptQueue = {
-                    if (!queueEnded) { queueEnded = true; onQueueEnd() }
+            var agentAttempts = 0
+            val eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
+            val waitCancellable: (Long) -> Boolean = wait ?: { ms ->
+                cancel?.awaitCancelled(ms) ?: try {
+                    Thread.sleep(ms); false
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt(); true
                 }
-                val guarded: (String) -> Unit = { s ->
-                    if (s.contains("\"choices\"")) emitted = true
-                    out(s)
-                }
-                try {
-                    soloChat(prepared, traeToken, uid, region, fn, guarded, onQueue, endAttemptQueue, cancel) { u, e ->
-                        settled = true; attemptUsage = u; attemptErr = e
+            }
+
+            /** 单次逻辑调用内的传输退避：预算不足不发请求；首事件后/已出 choices 绝不重试。 */
+            fun runWithRetry(
+                prefix: String,
+                noResult: String,
+                call: (Attempt, (JSONObject?, String?) -> Unit) -> Unit,
+            ): Pair<JSONObject?, String?> {
+                while (true) {
+                    if (!budget.tryConsume()) return null to (budget.lastError ?: noResult)
+                    val attempt = Attempt(sessionId)
+                    var attemptUsage: JSONObject? = null
+                    var attemptErr: String? = null
+                    var settled = false
+                    try {
+                        call(attempt) { u, e -> settled = true; attemptUsage = u; attemptErr = e }
+                    } catch (e: Exception) {
+                        settled = true
+                        attemptErr = "$prefix:exception:${e.javaClass.simpleName}"
                     }
-                } catch (e: Exception) {
-                    settled = true
-                    attemptErr = "solo:exception:${e.javaClass.simpleName}"
+                    if (cancel?.isCancelled == true) return attemptUsage to "cancelled"
+                    if (settled && attemptErr == null) return attemptUsage to null
+                    val failure = attemptErr ?: noResult
+                    budget.recordFailure(failure)
+                    if (!emitted && !attempt.firstEvent && isRetryableTransportError(failure) && budget.remaining > 0) {
+                        val delayMs = budget.nextRetryDelayMs()
+                        if (!quiet) {
+                            android.util.Log.w(TAG, "传输退避 ${delayMs}ms（已重试 ${budget.transportRetries} 次，剩余预算 ${budget.remaining}）err=$failure")
+                        }
+                        if (waitCancellable(delayMs) || cancel?.isCancelled == true) return attemptUsage to "cancelled"
+                        continue
+                    }
+                    return attemptUsage to failure
                 }
-                endAttemptQueue()
+            }
+
+            fun runAgent(): Pair<JSONObject?, String?> {
+                agentAttempts++
+                val start = System.nanoTime()
+                var firstByteMs: Long? = null
+                val guardedAgent = guardedAgent@{ frame: String ->
+                    if (cancel?.isCancelled == true) return@guardedAgent
+                    if (firstByteMs == null) firstByteMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                    if (frame.contains("\"choices\"")) emitted = true
+                    out(frame)
+                }
+                val (agentUsage, agentErr) = runWithRetry("agent", "agent:no_result") { attempt, result ->
+                    agent(attempt, guardedAgent, result)
+                }
+                if (agentErr != null) {
+                    TraeAgentV3Upstream.clearPreference(region, uid)
+                    if (!quiet) {
+                        val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                        val fields = failureLogFields(region, uid, prepared.optString("config_name"), agentAttempts,
+                            agentErr, emitted, firstByteMs, totalMs)
+                        android.util.Log.w(TAG, "agent-v3 任务失败 $fields")
+                    }
+                }
+                return agentUsage to agentErr
+            }
+
+            fun finishAgentFailure(agentErr: String): Boolean {
+                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return true }
+                if (agentErr == "cancelled") { onResult(null, "cancelled"); return true }
+                if (!emitted) return false
+                if (agentErr != "interrupted") out(errorFrame(soloErrorMessage(agentErr), "upstream_error"))
+                onResult(null, agentErr)
+                return true
+            }
+
+            if (eligible && TraeAgentV3Upstream.preferenceActive(region, uid)) {
+                val (agentUsage, agentErr) = runAgent()
                 if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-                if (settled && attemptErr == null) { onResult(attemptUsage, null); return }
-                usage = attemptUsage
-                err = attemptErr ?: "solo:exception:no_result"
-                if (emitted) {
-                    // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
-                    // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
-                    if (err != "interrupted") out(errorFrame(soloErrorMessage(err), "solo_error"))
-                    onResult(null, err)
-                    return
+                if (agentErr == null) { onResult(agentUsage, null); return }
+                if (finishAgentFailure(agentErr)) return
+                // 优先任务在 choices 前失败：已清除优先状态，继续原直连链，且本轮不再开第二个任务。
+            }
+
+            val model = prepared.optString("config_name")
+            val modelFn = functionOf(ModelsRepo.current(), model)
+            val candidates = soloFunctionCandidates(region, modelFn)
+            if (budget.remaining > 0) {
+                for ((idx, fn) in candidates.withIndex()) {
+                    val attemptStart = System.nanoTime()
+                    var firstByteMs: Long? = null
+                    var queueEnded = false
+                    val endAttemptQueue = {
+                        if (!queueEnded) { queueEnded = true; onQueueEnd() }
+                    }
+                    val guarded: (String) -> Unit = guarded@{ s ->
+                        if (cancel?.isCancelled == true) return@guarded
+                        if (firstByteMs == null) {
+                            firstByteMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStart)
+                        }
+                        if (s.contains("\"choices\"")) emitted = true
+                        out(s)
+                    }
+                    val (attemptUsage, attemptErr) = runWithRetry("solo", "solo:exception:no_result") { attempt, result ->
+                        try {
+                            direct(fn, attempt, guarded, endAttemptQueue, result)
+                        } finally {
+                            endAttemptQueue()
+                        }
+                    }
+                    if (cancel?.isCancelled == true || attemptErr == "cancelled") {
+                        onResult(null, "cancelled"); return
+                    }
+                    if (attemptErr == null) { onResult(attemptUsage, null); return }
+                    val failure = attemptErr
+                    usage = attemptUsage
+                    err = failure
+                    val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStart)
+                    val failureFields = failureLogFields(
+                        region, uid, model, idx + 1, failure, emitted, firstByteMs, totalMs,
+                    )
+                    if (!quiet) android.util.Log.w(TAG, "直连失败 $failureFields")
+                    if (emitted) {
+                        // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
+                        // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+                        if (failure != "interrupted") out(errorFrame(soloErrorMessage(failure), "solo_error"))
+                        onResult(null, failure)
+                        return
+                    }
+                    val next = candidates.getOrNull(idx + 1)
+                    if (next != null && isWrongFunctionError(failure) && budget.remaining > 0) {
+                        if (!quiet) android.util.Log.w(TAG, "直连重试 $failureFields nextFunction=$next")
+                        continue
+                    }
+                    break
                 }
-                val next = candidates.getOrNull(idx + 1)
-                if (next != null && isWrongFunctionError(err)) {
-                    android.util.Log.w(TAG, "直连 function $fn 被拒($err)，换 $next 重试")
-                    continue
-                }
-                break
             }
             if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            out(errorFrame(soloErrorMessage(err), soloErrorCode(err)))
-            onResult(usage, err)
+            if (err == "solo:4011" && !emitted && eligible && agentAttempts == 0 && budget.remaining > 0) {
+                val directUsage = usage
+                val (agentUsage, agentErr) = runAgent()
+                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+                if (agentErr == null) {
+                    // 只有“直连 4011 后完整成功”建立优先；优先任务自身成功不滑动续期。
+                    TraeAgentV3Upstream.markSuccess(region, uid)
+                    onResult(agentUsage, null)
+                    return
+                }
+                if (finishAgentFailure(agentErr)) return
+                // 任务在 choices 前失败：保留原直连 4011，不能用 agent 错误覆盖 P0 冷却/换号语义。
+                usage = directUsage
+                err = "solo:4011"
+            }
+            val finalErr = err ?: budget.lastError ?: "interrupted"
+            out(errorFrame(soloErrorMessage(finalErr), soloErrorCode(finalErr)))
+            onResult(usage, finalErr)
         } finally {
             gate.release()
+        }
+    }
+
+    /** 真编排 + 假传输：覆盖 4011 换通道、零重放、优先复位、取消与收尾次数。 */
+    private fun agentV3RoutingSelfCheck() {
+        val base = JSONObject().put("config_name", "glm-5").put("model", "glm-5")
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+        val choice = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"direct\"}}]}\n\n"
+
+        fun route(
+            uid: String,
+            region: TraeRegion = TraeRegion.CN,
+            token: String = "personal",
+            request: JSONObject = base,
+            cancel: CancelSignal? = null,
+            wait: ((Long) -> Boolean)? = null,
+            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+            agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+        ): Triple<List<String>, JSONObject?, String?> {
+            val frames = ArrayList<String>()
+            val results = ArrayList<Pair<JSONObject?, String?>>()
+            chatStreamWithTransports(
+                request, token, uid, region, frames::add, cancel, {}, {}, 1,
+                direct, agent, quiet = true, wait = wait,
+            ) { u, e -> results.add(u to e) }
+            check(results.size == 1) { "自检失败：agent-v3 fake onResult 必须恰好一次" }
+            check(hasIdleSlot(region, uid, 1)) { "自检失败：agent-v3 fake 后 AccountGate 未释放" }
+            return Triple(frames, results[0].first, results[0].second)
+        }
+
+        fun agentSuccess(out: (String) -> Unit, result: (JSONObject?, String?) -> Unit) {
+            val raw = "event: thought\ndata: {\"thought\":\"from-agent\"}\n\n" +
+                "event: token_usage\ndata: {\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}\n\n" +
+                "event: turn_completion\ndata: {\"task_completion\":true}\n\n"
+            TraeAgentV3Upstream.consume(raw.reader().buffered(), "glm-5", emptySet(), out, null, result)
+        }
+
+        run {
+            val uid = "fake-fallback-success"
+            var directCount = 0
+            var agentCount = 0
+            val first = route(uid,
+                direct = { _, _, _, _, result -> directCount++; result(null, "solo:4011") },
+                agent = { _, out, result -> agentCount++; agentSuccess(out, result) })
+            check(directCount == 1 && agentCount == 1 && first.third == null &&
+                first.first.joinToString("").contains("from-agent") && !first.first.joinToString("").contains("4011") &&
+                first.first.count { it == "data: [DONE]\n\n" } == 1 && first.second?.getInt("total_tokens") == 5) {
+                "自检失败：直连 4011 应回落 agent-v3 一次且隐藏原错误"
+            }
+            val second = route(uid,
+                direct = { _, _, _, _, result -> directCount++; result(null, "solo:4011") },
+                agent = { _, out, result -> agentCount++; agentSuccess(out, result) })
+            check(directCount == 1 && agentCount == 2 && second.third == null) {
+                "自检失败：agent-v3 成功后下一请求应优先任务"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+        }
+
+        run {
+            val uid = "fake-no-replay"
+            var agentCount = 0
+            val result = route(uid,
+                direct = { _, _, out, _, callback -> out(choice); callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(agentCount == 0 && result.third == "solo:4011") {
+                "自检失败：choices 后 4011 绝不允许 agent-v3 重放"
+            }
+        }
+
+        // IO 异常现在是可重试的传输错误，见 transportRetrySelfCheck；这里只钉非 4011 不回落 agent-v3。
+        for (code in listOf("solo:1005", "solo:4008", "solo:http:401", "solo:http:429")) {
+            var agentCount = 0
+            val result = route("fake-no-agent-$code",
+                direct = { _, _, _, _, callback -> callback(null, code) },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(agentCount == 0 && result.third == code) { "自检失败：非 4011 不得进入 agent-v3：$code" }
+        }
+        run {
+            var directCount = 0
+            var agentCount = 0
+            route("fake-wrong-function",
+                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4001") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(directCount == 2 && agentCount == 0) { "自检失败：4001 仍只走原 function 候选重试" }
+        }
+
+        run {
+            val uid = "fake-agent-refused"
+            var directCount = 0
+            var agentCount = 0
+            val first = route(uid,
+                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, "agent:empty") })
+            check(first.third == "solo:4011" && first.first.joinToString("").contains("4011") && agentCount == 1) {
+                "自检失败：agent 预 choices 失败必须返回原直连 4011"
+            }
+            val second = route(uid,
+                direct = { _, _, out, _, callback -> directCount++; out(choice); callback(null, null) },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(second.third == null && directCount == 2 && agentCount == 1) {
+                "自检失败：agent 失败后下一请求必须恢复直连优先"
+            }
+        }
+
+        run {
+            val uid = "fake-priority-reset"
+            var directCount = 0
+            var agentCount = 0
+            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
+            val first = route(uid,
+                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, "agent:empty") })
+            check(directCount == 1 && agentCount == 1 && first.third == "solo:4011") {
+                "自检失败：优先任务失败后本轮不得重复开任务"
+            }
+            check(!TraeAgentV3Upstream.preferenceActive(TraeRegion.CN, uid)) {
+                "自检失败：优先任务失败应立即清除一小时状态"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+        }
+
+        run {
+            val uid = "fake-agent-post-choices"
+            var directCount = 0
+            var agentCount = 0
+            val result = route(uid,
+                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
+                agent = { _, out, callback ->
+                    agentCount++
+                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+                    callback(null, "agent:4026")
+                })
+            check(directCount == 1 && agentCount == 1 && result.third == "agent:4026" &&
+                result.first.joinToString("").split("data: [DONE]").size - 1 == 1) {
+                "自检失败：agent 吐 choices 后失败不得回 direct 或重复 DONE"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+        }
+
+        run {
+            val image = JSONObject(base.toString()).put("messages", JSONArray().put(JSONObject()
+                .put("role", "user").put("content", JSONArray().put(JSONObject().put("type", "image_url")))))
+            var agentCount = 0
+            route("fake-current-image", request = image,
+                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            route("fake-sg", region = TraeRegion.SG,
+                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            val payload = android.util.Base64.encodeToString("{\"scope\":\"saas\"}".toByteArray(),
+                android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
+            route("fake-saas", token = "x.$payload.x",
+                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(agentCount == 0) { "自检失败：当前图片/SG/SaaS 必须保持原直连路径" }
+        }
+
+        run {
+            val uid = "fake-cancel-switch"
+            val cancel = CancelSignal()
+            var agentCount = 0
+            val result = route(uid, cancel = cancel,
+                direct = { _, _, _, _, callback -> cancel.cancel(); callback(null, "solo:4011") },
+                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            check(result.third == "cancelled" && agentCount == 0) {
+                "自检失败：切通道前取消不得启动 agent-v3"
+            }
+        }
+        run {
+            val uid = "fake-cancel-task"
+            val cancel = CancelSignal()
+            var directCount = 0
+            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
+            val result = route(uid, cancel = cancel,
+                direct = { _, _, _, _, callback -> directCount++; callback(null, null) },
+                agent = { _, out, callback ->
+                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
+                    cancel.cancel()
+                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"}}]}\n\n")
+                    callback(null, "cancelled")
+                })
+            check(result.third == "cancelled" && directCount == 0 &&
+                !result.first.joinToString("").contains("late") && result.first.none { it == "data: [DONE]\n\n" }) {
+                "自检失败：任务输出中取消不得晚发、回 direct 或补 DONE"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+        }
+        run {
+            val uid = "fake-cancel-before-first-frame"
+            val cancel = CancelSignal()
+            var directCount = 0
+            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
+            val result = route(uid, cancel = cancel,
+                direct = { _, _, _, _, callback -> directCount++; callback(null, null) },
+                agent = { _, _, callback -> cancel.cancel(); callback(null, "cancelled") })
+            check(result.third == "cancelled" && directCount == 0 && result.first.isEmpty()) {
+                "自检失败：任务等待首帧时取消不得输出或回 direct"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+        }
+    }
+
+    /** P1-2 传输层有限退避：fake 覆盖可重试/不重试、共享预算、取消打断与终态帧次数；不发真实网络。 */
+    private fun transportRetrySelfCheck() {
+        val base = JSONObject().put("config_name", "glm-5").put("model", "glm-5")
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
+        val choice = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"
+        val done = "data: [DONE]\n\n"
+        val usage = JSONObject().put("prompt_tokens", 1).put("completion_tokens", 2).put("total_tokens", 3)
+
+        fun route(
+            uid: String,
+            request: JSONObject = base,
+            cancel: CancelSignal? = null,
+            wait: ((Long) -> Boolean)? = null,
+            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+            agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
+                { _, _, result -> result(null, "agent:empty") },
+        ): Triple<List<String>, JSONObject?, String?> {
+            val frames = ArrayList<String>()
+            val results = ArrayList<Pair<JSONObject?, String?>>()
+            chatStreamWithTransports(
+                request, "personal", uid, TraeRegion.CN, frames::add, cancel, {}, {}, 1,
+                direct, agent, quiet = true, wait = wait,
+            ) { u, e -> results.add(u to e) }
+            check(results.size == 1) { "自检失败：传输退避后 onResult 必须恰好一次" }
+            check(hasIdleSlot(TraeRegion.CN, uid, 1)) { "自检失败：传输退避后 AccountGate 未释放" }
+            return Triple(frames, results[0].first, results[0].second)
+        }
+
+        fun errorFrames(frames: List<String>) = frames.count { it.contains("\"error\"") }
+        fun doneFrames(frames: List<String>) = frames.sumOf { f -> f.split("data: [DONE]").size - 1 }
+
+        // 502/503/504：重试到总预算 3 次（间隔 400–600 / 1200–1400ms），终态错误帧 + DONE 各恰好一次
+        for (code in listOf(502, 503, 504)) {
+            val delays = ArrayList<Long>()
+            var calls = 0
+            val r = route("retry-http-$code", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:http:$code") })
+            check(calls == 3 && delays.size == 2 && delays[0] in 400L..600L && delays[1] in 1200L..1400L &&
+                r.third == "solo:http:$code" && errorFrames(r.first) == 1 && doneFrames(r.first) == 1) {
+                "自检失败：HTTP $code 应退避重试到预算 3 次（delays=$delays calls=$calls err=${r.third}）"
+            }
+        }
+        // 优先 agent-v3 的 503：同一逻辑任务内传输重试 3 次，不产生第二个逻辑回落
+        run {
+            val uid = "retry-agent-http"
+            val delays = ArrayList<Long>()
+            var agentCalls = 0
+            var directCalls = 0
+            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
+            val r = route(uid, wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> directCalls++; cb(null, "solo:4011") },
+                agent = { _, _, cb -> agentCalls++; cb(null, "agent:http:503") })
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
+            check(agentCalls == 3 && directCalls == 0 && delays.size == 2 && r.third == "agent:http:503") {
+                "自检失败：优先 agent-v3 的 503 应在同一次逻辑任务内重试到预算耗尽"
+            }
+        }
+        // IO 异常可重试；非 IO 异常（参数/解析错）不重试
+        run {
+            val delays = ArrayList<Long>()
+            var calls = 0
+            val r = route("retry-io", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:exception:IOException") })
+            check(calls == 3 && delays.size == 2 && r.third == "solo:exception:IOException") {
+                "自检失败：IO 异常应退避重试到预算 3 次"
+            }
+            var badCalls = 0
+            val badDelays = ArrayList<Long>()
+            val bad = route("retry-param", wait = { badDelays.add(it); false },
+                direct = { _, _, _, _, cb -> badCalls++; cb(null, "solo:exception:JSONException") })
+            check(badCalls == 1 && badDelays.isEmpty() && bad.third == "solo:exception:JSONException") {
+                "自检失败：参数/解析异常不得重试"
+            }
+        }
+        // 业务码 / 4xx / 500 / 429 不重试
+        for (code in listOf("solo:1005", "solo:4008", "solo:http:400", "solo:http:401", "solo:http:429", "solo:http:500")) {
+            val delays = ArrayList<Long>()
+            var calls = 0
+            val r = route("retry-no-$code", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, code) })
+            check(calls == 1 && delays.isEmpty() && r.third == code) {
+                "自检失败：$code 不得进入传输退避"
+            }
+        }
+        // 4001/4023 仍只走 function 候选切换（不等待、不吃退避）
+        run {
+            var calls = 0
+            val delays = ArrayList<Long>()
+            val r = route("retry-candidate", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:4001") })
+            check(calls == 2 && delays.isEmpty() && r.third == "solo:4001") {
+                "自检失败：4001 仍只走原 function 候选切换且不等待"
+            }
+        }
+        // 首事件前静默可重试；首事件后（含排队事件）与 choices 后绝不重放
+        run {
+            val delays = ArrayList<Long>()
+            var calls = 0
+            val r = route("retry-silent", wait = { delays.add(it); false },
+                direct = { _, _, out, _, cb ->
+                    calls++
+                    if (calls == 1) cb(null, "solo:silent")
+                    else { out(choice); out(done); cb(usage, null) }
+                })
+            check(calls == 2 && delays.size == 1 && delays[0] in 400L..600L && r.third == null &&
+                r.second?.getInt("total_tokens") == 3 && doneFrames(r.first) == 1 && errorFrames(r.first) == 0) {
+                "自检失败：首事件前静默应重试一次并只保留成功流的 usage/DONE"
+            }
+            var afterCalls = 0
+            val afterDelays = ArrayList<Long>()
+            val after = route("retry-first-event", wait = { afterDelays.add(it); false },
+                direct = { _, attempt, _, _, cb -> afterCalls++; attempt.onFirstEvent(); cb(null, "solo:silent") })
+            check(afterCalls == 1 && afterDelays.isEmpty() && after.third == "solo:silent") {
+                "自检失败：已收到首事件（含排队）后不得重试"
+            }
+            var interruptedCalls = 0
+            val interruptedDelays = ArrayList<Long>()
+            val interrupted = route("retry-pre-interrupted", wait = { interruptedDelays.add(it); false },
+                direct = { _, _, _, _, cb -> interruptedCalls++; cb(null, "interrupted") })
+            check(interruptedCalls == 3 && interruptedDelays.size == 2 && interrupted.third == "interrupted") {
+                "自检失败：首事件前 interrupted 应退避重试"
+            }
+            var postInterruptedCalls = 0
+            val postDelays = ArrayList<Long>()
+            val post = route("retry-post-interrupted", wait = { postDelays.add(it); false },
+                direct = { _, attempt, _, _, cb ->
+                    postInterruptedCalls++; attempt.onFirstEvent(); cb(null, "interrupted")
+                })
+            check(postInterruptedCalls == 1 && postDelays.isEmpty() && post.third == "interrupted") {
+                "自检失败：首事件后 interrupted 不得重试"
+            }
+            var choicesCalls = 0
+            val choicesDelays = ArrayList<Long>()
+            val choices = route("retry-choices", wait = { choicesDelays.add(it); false },
+                direct = { _, _, out, _, cb -> choicesCalls++; out(choice); cb(null, "solo:silent") })
+            check(choicesCalls == 1 && choicesDelays.isEmpty() && choices.third == "solo:silent" &&
+                choices.first.size == 2 && choices.first[0] == choice &&
+                errorFrames(choices.first) == 1 && doneFrames(choices.first) == 1) {
+                "自检失败：已输出 choices 后绝不重放，只补一次错误帧收尾"
+            }
+        }
+        // 4011 回落仍只一次逻辑任务；agent 传输重试共享同一预算
+        run {
+            val delays = ArrayList<Long>()
+            var directCalls = 0
+            var agentCalls = 0
+            val r = route("retry-4011-budget", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> directCalls++; cb(null, "solo:4011") },
+                agent = { _, _, cb -> agentCalls++; cb(null, "agent:silent") })
+            check(directCalls == 1 && agentCalls == 2 && delays.size == 1 &&
+                delays[0] in 400L..600L && r.third == "solo:4011") {
+                "自检失败：4011 回落 agent-v3 仍只一次，且重试共享请求级预算"
+            }
+        }
+        // session_id 每请求一次，跨候选/回落/重试保持；客户端显式 session_id 优先
+        run {
+            val seen = ArrayList<String>()
+            var directCalls = 0
+            val r = route("retry-session", wait = { false },
+                direct = { _, attempt, _, _, cb ->
+                    seen.add(attempt.sessionId); directCalls++
+                    cb(null, if (directCalls == 1) "solo:4001" else "solo:4011")
+                },
+                agent = { attempt, out, cb ->
+                    seen.add(attempt.sessionId)
+                    out(choice); out(done); cb(usage, null)
+                })
+            check(r.third == null && seen.size == 3 && seen.all { it == seen[0] } && seen[0].isNotBlank()) {
+                "自检失败：session_id 必须跨候选/回落/重试保持同一值"
+            }
+            var clientSession = ""
+            route("retry-session-explicit",
+                request = JSONObject(base.toString()).put("session_id", "client-session-1"),
+                direct = { _, attempt, _, _, cb -> clientSession = attempt.sessionId; cb(null, "solo:http:400") })
+            check(clientSession == "client-session-1") { "自检失败：客户端显式 session_id 必须保留" }
+        }
+        // 预算耗尽后的换号入口：0 上游调用，补 errorFrame + onResult(lastError)
+        run {
+            val cancel = CancelSignal()
+            var calls = 0
+            val first = route("retry-failover", cancel = cancel, wait = { false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:http:503") })
+            val second = route("retry-failover", cancel = cancel,
+                direct = { _, _, _, _, cb -> calls++; cb(null, null) })
+            check(first.third == "solo:http:503" && calls == 3 && second.third == "solo:http:503" &&
+                errorFrames(second.first) == 1 && doneFrames(second.first) == 1) {
+                "自检失败：预算耗尽后的换号入口必须 0 上游调用并补最后一次错误"
+            }
+        }
+        // 取消打断退避：真实 CancelSignal 等待被 cancel 唤醒，释放 AccountGate，不补错误帧
+        run {
+            val cancel = CancelSignal()
+            var calls = 0
+            val started = System.nanoTime()
+            val canceller = thread(name = "retry-cancel-selfcheck") { Thread.sleep(40); cancel.cancel() }
+            val r = route("retry-cancel", cancel = cancel,
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:http:503") })
+            canceller.join()
+            val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+            check(r.third == "cancelled" && calls == 1 && r.first.isEmpty() && elapsed < 400L) {
+                "自检失败：取消必须打断退避等待并释放名额（calls=$calls elapsed=${elapsed}ms）"
+            }
+            val cancel2 = CancelSignal()
+            var calls2 = 0
+            val r2 = route("retry-cancel-fake", cancel = cancel2, wait = { true },
+                direct = { _, _, _, _, cb -> calls2++; cb(null, "solo:http:503") })
+            check(r2.third == "cancelled" && calls2 == 1 && r2.first.isEmpty()) {
+                "自检失败：退避等待被取消后不得继续下一次尝试"
+            }
+        }
+        // 429 不进入传输退避（全冷却 429 由 LocalFakeServer 前置返回，上游 0 调用）
+        run {
+            val delays = ArrayList<Long>()
+            var calls = 0
+            val r = route("retry-429-check", wait = { delays.add(it); false },
+                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:http:429") })
+            check(calls == 1 && delays.isEmpty() && r.third == "solo:http:429" &&
+                LocalFakeServer.shouldRejectAllCooling(2, 0) &&
+                !LocalFakeServer.shouldRejectAllCooling(2, 1)) {
+                "自检失败：429 不得传输重试；全冷却前置应返回 429 且上游 0 调用"
+            }
+        }
+        // 首事件看门狗：超时只触发一次，首事件/disarm 后立即解除；silent 映射优先级
+        run {
+            val hits = java.util.concurrent.atomic.AtomicInteger(0)
+            val fired = CountDownLatch(1)
+            val wd = FirstEventWatchdog(30L) { hits.incrementAndGet(); fired.countDown() }
+            check(fired.await(1, TimeUnit.SECONDS) && wd.timedOut && hits.get() == 1) {
+                "自检失败：首事件看门狗超时必须触发一次"
+            }
+            val disarmed = FirstEventWatchdog(30L) { hits.incrementAndGet() }
+            disarmed.disarm()
+            val first = FirstEventWatchdog(30L) { hits.incrementAndGet() }
+            first.firstEvent()
+            Thread.sleep(60)
+            check(!disarmed.timedOut && !first.timedOut && hits.get() == 1) {
+                "自检失败：首事件/disarm 后看门狗不得再触发"
+            }
+            check(mapSilentError("interrupted", true, false, false, "solo:silent") == "solo:silent" &&
+                mapSilentError("interrupted", true, true, false, "solo:silent") == "interrupted" &&
+                mapSilentError("interrupted", true, false, true, "solo:silent") == "cancelled" &&
+                mapSilentError(null, true, false, false, "solo:silent") == null &&
+                mapSilentError("solo:http:503", false, false, false, "solo:silent") == "solo:http:503") {
+                "自检失败：首事件静默映射必须区分取消/首事件后/成功"
+            }
+        }
+        // 退避档位：400ms / 1200ms + 0–200ms jitter；session_id 每请求只取一次
+        run {
+            val b = RequestBudget()
+            check(b.remaining == 3 && b.tryConsume() && b.remaining == 2) { "自检失败：传输预算初始应为 3 次" }
+            check(b.nextRetryDelayMs(0L) == 400L && b.nextRetryDelayMs(0L) == 1200L &&
+                b.nextRetryDelayMs(999L) == 1400L) { "自检失败：退避档位必须 400/1200ms + 0–200ms jitter" }
+            val b2 = RequestBudget()
+            check(b2.sessionId("a") == "a" && b2.sessionId("b") == "a") {
+                "自检失败：session_id 每请求只生成/采纳一次"
+            }
         }
     }
 
@@ -1528,13 +2436,56 @@ object TraeUpstream {
         "solo:4017" -> "账号被临时风控限制（4017），请稍后重试"
         "solo:4008" -> "当前账号 SOLO 额度已用完（4008）"
         "solo:4001", "solo:4023" -> "模型与当前直连通道不匹配（${err.removePrefix("solo:")}）"
+        "solo:silent" -> "直连通道首事件超时（静默），请稍后重试"
+        "agent:silent" -> "agent-v3 首事件超时（静默），请稍后重试"
+        "agent:empty" -> "agent-v3 任务未返回有效内容"
+        "agent:unfinished" -> "agent-v3 任务未完成且未返回有效内容"
+        "agent:ineligible" -> "当前请求不适用 agent-v3 通道"
         "local_queue_timeout" -> "本地排队等待超时，当前账号请求较多，请稍后重试"
         "interrupted" -> "直连通道中断"
         else -> when {
             err.startsWith("solo:http:") -> "直连上游返回 HTTP ${err.substringAfterLast(':')}"
             err.startsWith("solo:exception:") -> "直连请求异常（${err.substringAfterLast(':')}）"
+            err.startsWith("agent:http:") -> "agent-v3 上游返回 HTTP ${err.substringAfterLast(':')}"
+            err.startsWith("agent:exception:") -> "agent-v3 请求异常（${err.substringAfterLast(':')}）"
+            err.startsWith("agent:") -> "agent-v3 任务失败（${err.removePrefix("agent:")}）"
             else -> "直连请求失败：$err"
         }
+    }
+
+    /** 失败/重试共用白名单字段；err 只由本地产出，响应正文、prompt 与凭证不进入日志。 */
+    internal fun failureLogFields(
+        region: TraeRegion,
+        uid: String,
+        model: String,
+        attempt: Int,
+        err: String,
+        choicesEmitted: Boolean,
+        firstByteMs: Long?,
+        totalMs: Long,
+    ): String {
+        val channel = when {
+            err.startsWith("solo:http:") -> "HTTP"
+            err.startsWith("solo:exception:") -> "EXCEPTION"
+            err.startsWith("solo:") -> "SSE"
+            err.startsWith("agent:http:") -> "AGENT_HTTP"
+            err.startsWith("agent:exception:") -> "AGENT_EXCEPTION"
+            err.startsWith("agent:") -> "AGENT"
+            else -> "LOCAL"
+        }
+        val code = when (channel) {
+            "HTTP" -> err.removePrefix("solo:http:")
+            "SSE" -> err.removePrefix("solo:")
+            "EXCEPTION" -> err.removePrefix("solo:exception:")
+            "AGENT_HTTP" -> err.removePrefix("agent:http:")
+            "AGENT_EXCEPTION" -> err.removePrefix("agent:exception:")
+            "AGENT" -> err.removePrefix("agent:")
+            else -> err
+        }
+        val cooldown = LocalFakeServer.classifyUpstreamError(err).name
+        return "region=${region.name} uid=$uid model=$model attempt=$attempt channel=$channel " +
+            "code=$code choices=$choicesEmitted cooldownDecision=$cooldown " +
+            "firstByteMs=${firstByteMs ?: -1L} totalMs=$totalMs"
     }
 
     /**
@@ -1553,12 +2504,14 @@ object TraeUpstream {
         onQueue: (Int) -> Unit,
         onQueueEnd: () -> Unit,
         cancel: CancelSignal? = null,
+        attempt: Attempt,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
         // 复制一份再补 session_id/function：不污染调用方的 prepared（候选 function 重试还要用它）。
         // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
+        // P1-2：session_id 由 RequestBudget 每请求生成一次，跨直连/agent-v3/重试/候选/换号保持。
         val body = JSONObject(prepared.toString())
-        if (!body.has("session_id")) body.put("session_id", java.util.UUID.randomUUID().toString())
+        body.put("session_id", attempt.sessionId)
         body.put("function", fn)
         val req = Request.Builder()
             .url(region.agentHost + EP_CHAT)
@@ -1567,19 +2520,38 @@ object TraeUpstream {
             .build()
         val call = client.newCall(req)
         cancel?.register(call)
+        var reported = false
+        fun report(u: JSONObject?, e: String?) {
+            if (!reported) { reported = true; onResult(u, e) }
+        }
+        val watchdog = FirstEventWatchdog(FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val t = (resp.body?.string() ?: "").take(200)
-                    android.util.Log.w(TAG, "llm_utils_chat http ${resp.code}: $t")
+                    // 统一由 chatStream 记录白名单诊断字段；响应正文可能含敏感材料，不落日志。
                     onQueueEnd()
-                    onResult(null, "solo:http:${resp.code}")
+                    report(null, "solo:http:${resp.code}")
                     return
                 }
                 val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-                streamSse(br, out, onResult, onQueue, onQueueEnd)
+                streamSse(br, out, { u, e ->
+                    report(u, mapSilentError(
+                        e, watchdog.timedOut, attempt.firstEvent,
+                        cancel?.isCancelled == true, "solo:silent",
+                    ))
+                }, onQueue, onQueueEnd, onFirstEvent = {
+                    watchdog.firstEvent()
+                    attempt.onFirstEvent()
+                })
             }
+        } catch (e: java.io.IOException) {
+            onQueueEnd()
+            report(null, mapSilentError(
+                "solo:exception:${e.javaClass.simpleName}", watchdog.timedOut, attempt.firstEvent,
+                cancel?.isCancelled == true, "solo:silent",
+            ))
         } finally {
+            watchdog.disarm()
             cancel?.unregister(call)
         }
     }
@@ -1594,6 +2566,7 @@ object TraeUpstream {
         onResult: (JSONObject?, String?) -> Unit,
         onQueue: (Int) -> Unit = {},
         onQueueEnd: () -> Unit = {},
+        onFirstEvent: (() -> Unit)? = null,
     ) {
         var queueEnded = false
         fun endQueue() {
@@ -1605,6 +2578,7 @@ object TraeUpstream {
         var sawDone = false
         var settled = false
         var wrote = false
+        var firstEventSeen = false
         /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
         var sawToolCall = false
         val ev = SseState()
@@ -1636,6 +2610,7 @@ object TraeUpstream {
         while (true) {
             val line = br.readLine() ?: break
             val v = ev.scan(line) ?: continue
+            if (!firstEventSeen) { firstEventSeen = true; onFirstEvent?.invoke() }
             when (v.event) {
                 "output" -> {
                     // 上游开始吐正文（含思考/工具帧）就说明已经离开排队阶段，立刻收起排队态。

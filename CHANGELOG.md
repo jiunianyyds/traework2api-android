@@ -3,6 +3,141 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.84] - 2026-12-23
+`versionName` 0.4.83 → **0.4.84**、`versionCode` 87 → **88**。
+
+1. 模型按目录原名传递，保留 `-max` 等后缀。
+2. 多段 token 用量合并统计，避免只记到最后一段。
+3. 修复工具调用被漏接导致失败的问题：同时兼容 `run_mcp` 与工具直调并归一工具名，未声明的工具仍不执行。
+
+## [0.4.83] - 2026-12-23
+`versionName` 0.4.82 → **0.4.83**、`versionCode` 86 → **87**。
+
+一键签到按钮恢复可重复点击：
+
+1. 平时显示「一键签到全部账号」，部分已签显示「补齐剩余账号」，仅签到进行中显示「签到中…」并禁用。
+2. 每次点击先查账号签到状态：已签到跳过，未签到才签到；批量签完后新增的账号也能再次点击补签。
+
+## [0.4.82] - 2026-12-23
+`versionName` 0.4.81 → **0.4.82**、`versionCode` 85 → **86**。
+
+账号设置新增「转发选号」分区（在「积分监测 · 自动换号」之后、「备份」之前），两个开关默认均关闭：
+
+1. **请求前临时选号**：关闭时保持当前账号按本地队列排队；开启后当前号无空闲槽位或冷却时，临时使用其它空闲国服账号（不改当前账号、不持久化）。
+2. **失败后自动换号**：关闭时上游失败直接返回错误，不切换当前账号、不标记冷却；开启后按原规则冷却并切换当前账号。
+3. 两个开关切换立即生效、重启后保持；低余额/临期自动换号仍由「积分监测 · 自动换号」单独控制。
+
+## [0.4.81] - 2026-12-23
+`versionName` 0.4.80 → **0.4.81**、`versionCode` 84 → **85**。
+
+1. **未知/非法/空目录模型**：在本地直接返回 HTTP 400（`model_not_found` / `invalid_model` / `model_catalog_not_ready`），缺失模型回落当前目录首个非会员模型，不再把未知模型送给上游触发 4011/4001 与 10 分钟账号冷却。
+2. **账号详情签到奖励**：改用真实 `credits`，去掉写死 `+100`。
+3. **一键签到按钮**：全部国服账号今日已签时禁用并显示「今日已全部签到」（0.4.83 起已恢复可重复点击）。
+4. **旧 DeviceProof 数据清理**：启动时幂等清理 0.4.74 遗留的 `dp_*` 键与 `cn_device_proof_experiment`。
+5. **模型数量口径**：当前模型目录统一为 25 个（随上游更新）。
+6. **账号页底部避让**：内容视口底部避开胶囊导航，最底部「账号设置」不再被遮挡或误触「模型」Tab。
+
+## [0.4.80] - 2026-12-23
+`versionName` 0.4.79 → **0.4.80**、`versionCode` 83 → **84**。
+
+P2：先核查再修两处确定代码缺陷：
+
+1. **过期旧 token 泄露给调用方**（`TraeAuthApi.kt`）：`validTokenForUid` 与 `ensureValidToken` 原来在 refresh 缺失/续期异常时直接返回 `accessToken.takeIf { isNotBlank() }`，即使 token 已过期也返回。新增 `fallbackTokenIfValid(accessToken, expiresAt)`：仅 nonblank 且 `expiredWithin(expiresAt, 0)` 为 false 才返回旧 token；否则返回 null。`TraeAuthApi.selfCheck` 补 4 条边界断言（未过期/过期/exp=0/空串）。
+2. **当前账号卡签到按钮无 9074 重试**（`MainActivity.kt`）：`claimCheckin` 现在与 `BatchCheckin` 一致，claim 返回 9074 时等待 2 秒重试一次（常量 `CHECKIN_9074_RETRY_MS=2000`），仍失败提示已自动重试一次。
+3. **未改（需确认/非缺陷）**：`TraeAuthStore.pickFailoverCandidate` 只剩国际服时仍回退到国际服（现有自检明确要求“聊胜于无”，属既有策略，不属本次 P2）；`accountChooser` 的自动选号与 `failoverProvider` 主动切 active 的策略未改；403 现场归因仍需用户日志。
+4. **验证**：`assembleDebug --offline` 成功，MuMu 安装 0.4.80/84，冷启动自检通过、无 FATAL/自检失败，`/healthz` 200 ok；未做 live 签到。APK：`out/TraeWork2API-0.4.80-debug.apk`；详见 `out/release-0.4.80.md`。
+
+## [0.4.79] - 2026-12-23
+`versionName` 0.4.78 → **0.4.79**、`versionCode` 82 → **83**。
+
+P1：修复一键签到部分账号 9074 失败与单账号补签覆盖整批结果：
+
+1. **9074 自动重试一次**（`BatchCheckin.kt`）：新增 `CHECKIN_9074_RETRY_DELAY_MS=2000`；查询签到状态返回业务码 9074 时等待 2 秒重查一次；`claim` 返回 9074 时等待 2 秒重试一次；仍失败保留「操作过于频繁（9074）」文案并注明已自动重试一次。网络失败（null）不会重试。
+2. **查询结果带业务码**（`TraeUpstream.kt`）：新增 `CheckinLookup(status, code)` 与 `fetchCheckinLookup`；`fetchCheckin` 兼容委托。`BatchCheckin.checkinOne` 对 `code=1001` 明确提示「登录已失效，请重新登录」，其余状态查询失败仍保持原综合提示。
+3. **单账号补签合并结果**（`BatchCheckin.kt`）：新增 `mergeResult(existing, single)`，按 uid 替换/追加；`runOne` 读取当天已有 `last_results` 后合并写回，不再覆盖整批。补 `BatchCheckin.selfCheck` 两条断言（保留其它账号、同 uid 替换）。
+4. **未处理**：`MainActivity.claimCheckin`（当前账号卡签到按钮）不经过 `BatchCheckin`，未加 9074 重试；`validTokenForUid` 续期失败返回旧 token、`failoverProvider` 国际服兜底仍未改。
+5. **验证**：`assembleDebug --offline` 成功，MuMu 安装 0.4.79/83，冷启动自检通过、无 FATAL/自检失败，`/healthz` 200 ok。因会消耗真实签到次数，未做 live 签到 claim 测试。APK：`out/TraeWork2API-0.4.79-debug.apk`；详见 `out/release-0.4.79.md`。
+
+## [0.4.78] - 2026-12-23
+`versionName` 0.4.77 → **0.4.78**、`versionCode` 81 → **82**。
+
+修复 0.4.72 多账号选号可能选到国际服/失效账号导致的上游 403：
+
+1. **选号候选过滤**（`Gateway.kt`）：新增 `isChooserCandidate`，只接受 `region.isSupported`（当前仅 CN）且未冷却的账号；`usableAccountCountProvider` 只统计这些账号，国际服账号不再抬高每账号并发上限（1 路/2 路）。
+2. **accountChooser 收紧**（`Gateway.kt`）：当前账号区域不受支持时不主动选号；候选只从国服未冷却账号取；逐个候选调用 `validTokenForUid`，取 token 失败或解密失败的候选跳过并尝试下一个，不再选中第一个无效账号后直接返回 null。
+3. **自检**（`Gateway.selfCheck`）：断言 CN 账号进入候选、SG 账号不会进入自动选号列表。
+4. **范围**：本版只处理 P0 选号过滤；未改 0.4.72 的签到路径、`runOne` 覆盖 `last_results`、`failoverProvider` 行为或 0.4.71→0.4.72 的其他逻辑。
+5. **验证**：`assembleDebug --offline` 成功，MuMu 0.4.78/82 安装冷启动自检通过，无 FATAL/自检失败，`/healthz` 200 ok。APK：`out/TraeWork2API-0.4.78-debug.apk`；详见 `out/release-0.4.78.md`。
+
+## [0.4.77] - 2026-12-23
+`versionName` 0.4.76 → **0.4.77**、`versionCode` 80 → **81**。
+
+本版实现 **P1-2 传输层有限退避**，并扩大 agent-v3 的 live 覆盖；不改 UI、认证、存储，不做 P1-1、SSE 心跳、长冷却或 DeviceProof。
+
+1. **请求级共享预算**（`TraeUpstream.kt`）：`RequestBudget` 每客户端请求最多 3 次出站尝试，挂在 `CancelSignal.requestBudget`；`LocalFakeServer` 每请求新建 `CancelSignal`，换号复用同一对象，因此初始请求、传输重试、function 候选切换、agent-v3 回落与换号首次尝试共享同一预算。预算耗尽后的换号入口在取名额/发上游前返回 errorFrame+onResult(lastError)，0 上游调用。
+2. **可重试范围**：仅 IO 异常（IOException/SocketTimeout/Connect/UnknownHost/Socket/SSL/EOF/StreamReset 等）、HTTP 502/503/504、首事件前静默（`solo:silent`/`agent:silent`）、首事件前 `interrupted`。业务码 `4011/1005/4008/4001/4023/429`、其它 4xx/500、已收到首事件（含排队事件）、已输出 choices、取消、参数/解析异常一律不重试；4001/4023 仍只走既有 function 候选切换，4011 仍只回落 agent-v3 一次。
+3. **退避与取消**：第 1/2 次重试等待 400ms/1200ms + 0–200ms jitter；等待在 `AccountGate` 名额持有期间进行，可被 `CancelSignal.cancel()` 立即唤醒并释放名额；取消后不补错误帧、不记 usage。同一请求内所有尝试（直连候选、重试、agent-v3、换号）保持同一个 `session_id`，客户端显式传入优先。
+4. **首事件看门狗**：从发请求到首个完整 SSE 事件（含排队/`agent_identity`）设 15,000ms 集中常量；超时取消本次 Call 并映射 `solo:silent`/`agent:silent`，收到首事件或结束时 disarm；取消优先。
+5. **与既有机制**：`agentAttempts` 仅逻辑任务调用时 +1，传输重试不增；4011→agent-v3 仍只一次；choices 后错误零重放；全冷却 429 前置不变；usage 每客户端请求一次，终态 `DONE` 恰好一次。
+6. **验证**：
+   - 独立 fake（真实 Gateway/LocalFakeServer + loopback fake upstream，临时 instrumentation 不进入发布源码）：`SHIPPED_SELF_CHECKS PASS`、`RETRY_503_SUCCESS PASS attempts=3 gaps=489/1233ms session shared DONE=1`、`RETRY_504_EXHAUSTED PASS attempts=3 downstream=502 no 4th request`、`CHOICES_NO_REPLAY PASS attempts=1 no agent no retry DONE=1`、`RETRY_4011_AGENT PASS 503->4011->agent sequence=3 shared session agent usage=1`、`ALL_FAKE_E2E PASS`。
+   - MuMu 当前 CN 账号 `3695871032827027` live 矩阵：`deepseek-v4.1-flash-1214`、`qwen3.8-flash`、`doubao-seed-2.2-turbo` 三个模型 × stream/non-stream 均 HTTP 200、正文 `OK`、stream `DONE=1`；每个模型直连均先记录 `solo:4011`，由 agent-v3 回落成功。工具循环 `read_file` 读取 `/sdcard/Download/DSH-Go/test.txt`（内容 `DSH_LOCAL_075_9F3A7C`）并回灌后最终正文为本地文件内容。
+   - 多账号、SG、企业账号、当前轮图片仍未覆盖；15s 看门狗在 live 中未触发，未调整阈值。
+7. **最终 APK**：`out/TraeWork2API-0.4.77-debug.apk`（1,904,023 字节），SHA-256 `5A5A4B36A57249059AC76EA3B96FD01FB8234B70DBEA830383D261F020962122`，MuMu 安装包哈希一致，版本 0.4.77/81；冷启动无 FATAL/自检失败，`/healthz` 200 ok、`/v1/models` 200。详见 `out/release-0.4.77.md`。
+
+## [0.4.76] - 2026-12-22
+`versionName` 0.4.75 → **0.4.76**、`versionCode` 79 → **80**。
+
+**删除 0.4.74 的 CN DeviceProof 实验开关与实现**，避免用户误触无效功能：
+
+1. **移除 UI**（`MainActivity.kt`）：删除「账号设置 → CN DeviceProof 实验」开关、状态行、强制续期逻辑及账号详情里的 DeviceProof 状态展示。
+2. **移除认证与存储**（`TraeAuthApi.kt` / `TraeAuthStore.kt`）：删除 P-256 设备证明换票（SOLO→IDE 双候选）、`DeviceProofCrypto`、`dp_*` 材料生成/读取、备份导入导出中的 `deviceProof` 字段及相关自检。续期恢复为原来的 legacy `/cloudide/.../ExchangeToken` 单一路径。
+3. **兼容**：已登录账号的 token/refresh 不受影响；旧数据里遗留的 `dp_*` 键不再读取（不主动清理）；含旧 `deviceProof` 字段的备份仍可导入，该字段被忽略。15 位聊天 `deviceIdFor` 与 0.4.75 agent-v3 回落保持不变。
+4. **背景**：0.4.74 实测换票 HTTP 200 且 `DeviceBindStatus=BOUND`，但当前账号实验关闭/开启各 5 次仍全部首帧 4011，未改善聊天；该开关已无使用价值。
+5. **验证与产物**：离线构建、冷启动自检、MuMu 安装与 agent-v3 基础回归通过；最终 `out/TraeWork2API-0.4.76-debug.apk`，详见 `out/release-0.4.76.md`。
+
+## [0.4.75] - 2026-12-22
+`versionName` 0.4.74 → **0.4.75**、`versionCode` 78 → **79**。
+
+本版加入 **CN agent-v3 `create_agent_task` 回落通道**，用于绕过 `llm_utils_chat` 的 4011。仅 CN 个人账号、直连未输出任何 choices 且返回 `solo:4011` 时触发一次；成功后按 host+uid 内存优先 1 小时，失败立即恢复直连优先。不恢复 remote/v1 云端沙箱。
+
+1. **新增 `TraeAgentV3Upstream.kt`**：实现 magpie 0.2.83 / `779f440` 的 `POST https://api5-normal.mchost.guru/api/agent/v3/create_agent_task`。请求体 AES-256-GCM 加密（key 前 8 字节 XOR 8 字节 salt、12 字节 nonce、秒级 `X-Requested-At` 为 AAD、`base64(nonce||ct||tag)`），客户端版本头 `3.4.38 / 20261124`；模型取基础 `config_name`（去掉 `-max` 后缀）；历史按 user/assistant/tool 拍平，system 进 `raw_rules`；工具只以请求声明的客户端工具进入 MCP server `client`，`mcp_tool_name` 为 map。
+2. **回落编排**（`TraeUpstream.kt`）：仅 `region == CN`、非 SaaS token、当前轮无图片、直连 `solo:4011` 且 `choices=false`、未取消时调用 agent-v3 一次。choices 已输出后任何错误都绝不换路重放；当前轮图片、SG、SaaS 继续走原直连路径；agent-v3 失败时保留原直连 4011 语义（P0 冷却/换号不变）。复用现有 `AccountGate`、`CancelSignal`、`choices/emitted` 和 OkHttp。
+3. **工具本地执行边界**：只接受 `run_mcp` + `server_name=client` + inner 工具在声明集合内（支持 `client_` 前缀归一），参数分片合并后转为 OpenAI `tool_calls` 交给客户端；`web_search`、`finish`、`EnvironmentSetup`、终端/云文件工具及未声明 inner 一律丢弃。App 不执行工具，DSH 等客户端在 Android 本地执行并回灌 `tool` 消息；下一轮历史同时识别 `function` 与 `function_call`。
+4. **SSE 转换**：`thought`/`output`/`message` 转为 OpenAI delta（`thought` 正文、`reasoning_content` 推理），`tool_call` 聚合为 `tool_calls`，`token_usage` 归一为 usage，`turn_completion/done/chat_done` 收尾；无正文且无有效工具调用时按 `agent:empty` / `agent:unfinished` 报错。usage、`finish_reason` 与 `[DONE]` 各恰好一次。
+5. **优先状态**：完整成功后按 `agentHost+uid` 记 1 小时内存优先（不持久化、不跨账号）；优先任务在 choices 前失败立即清除，本轮回直连一次且不再开第二个任务；优先任务自身成功不滑动续期。
+6. **离线自检与独立 fake**：AES 固定向量、headers/body、history/system、MCP map、`run_mcp` 白名单、参数分片、并行调用、工具结果回灌、4011 回落时机、choices 后零重放、1 小时优先/失败复位、取消、P0 全冷却 429 均覆盖；独立 fake 结果 `ALL_GATEWAY_FAKE PASS`。
+7. **MuMu 当前账号实测**：同账号同模型 `deepseek-v4.1-flash-1214` 下，直连 `llm_utils_chat` HTTP 200 但首事件 `error/4011`；agent-v3 HTTP 200，首业务事件 `thought`，正文 `AGENT075_OK`，usage 正常。non-stream 与 stream 均通过（stream `DONE=1`）。工具链实测：请求声明 `read_file` 后 agent-v3 返回 `tool_calls(read_file, path=/sdcard/Download/DSH-Go/test.txt)`；由客户端本地读取该文件后回灌 tool 结果，下一轮回复 `DSH_LOCAL_075_9F3A7C`。**当前账号 4011 经 agent-v3 恢复业务正文，工具仍由本地执行。**
+8. **最终 APK 与集成**：`build-apk.ps1` 生成 `out/TraeWork2API-0.4.75-debug.apk`（1,904,223 字节），SHA-256 `11CB928771BCB3753FD826CDC1B6B8DFDF70D5208B0A57F7F6816E7DE84D3A90`，与 MuMu 安装包哈希一致，版本 0.4.75/79；`/healthz` 200/ok、`/v1/models` 200/24。详见 `out/release-0.4.75.md`。
+
+## [0.4.74] - 2026-12-22
+`versionName` 0.4.73 → **0.4.74**、`versionCode` 77 → **78**。
+
+本版交付**默认关闭的 CN DeviceProof 绑定换票实验**：验证设备绑定能否改善自然 4011，不把换票成功或 `BOUND` 等同于聊天恢复，也不宣称 4011 根治。
+
+1. **实验开关与续期入口**（`MainActivity.kt` / `TraeAuthApi.kt`）：「账号 → 账号设置 → CN DeviceProof 实验 → 绑定换票」默认关闭；仅 CN 且开启后、确实需要续期时进入实验。开关 `false → true` 通过既有 `Gateway.locked`、`loadActiveSession` 和密文 CAS 强制续期一次；已开启时新登录仍先走 legacy 取得 UID，保存后才尝试绑定。关闭本身不换票、不清状态；SG 与 fresh/off 保持 legacy。
+2. **DeviceProof 协议**（`TraeAuthApi.kt`）：绑定端点固定为 `region.ugHost + /trae/api/v3/oauth/ExchangeToken`，顺序为 `SOLO_PC/0.1.64` → `IDE_PC/3.3.99` → legacy。请求含 12 项 `DeviceInfo` 与 3 项 `DeviceProof`；P-256 私钥对六段 UTF-8 原文做 `SHA256withECDSA`，输出 DER + 标准 Base64；每次候选使用新的 Unix 秒时间戳和 32 位小写 hex nonce。任一候选 `2xx + Token` 即停止，不继续消耗候选。
+3. **每账号持久化与兼容**（`TraeAuthStore.kt`）：仅实验续期时懒生成 64 位小写 hex machine 与 P-256 密钥；PKCS8 私钥和 SPKI 公钥均复用现有 AES-256-GCM/AndroidKeyStore，材料首写获胜、残缺不自动重生。既有 15 位聊天 `deviceIdFor`、聊天头与 `AccountMeta` 不变，默认关闭不生成 `dp_*`、不迁移健康账号；删除、导入导出和跨重启均覆盖设备材料及状态。
+4. **真实回退与 refresh 轮换**：绑定候选全失败才以同一续期快照 refresh 调 legacy；两条路都在上游返回非空 `RefreshToken` 时轮换，否则沿用旧值。双失败不写 access/refresh/expiresAt 或绑定状态；`2xx + Token` 但无状态字段为 `proofUsed=true/bound=false/UNKNOWN`，只有原始字段明确为 `BOUND` 才记绑定成功，legacy 成功为 `false/false/LEGACY`。
+5. **离线自检与独立 fake**：固定 P-256 密钥正反验签、DER/Base64、六段原文、顶层 6 项/DeviceInfo 12 项/Proof 3 项、默认关闭、稳定派生、legacy 状态和旧状态序列化均进入 `selfCheck`，不自发网络请求。t3 的 9 组 DeviceProof fake 覆盖 SOLO/IDE/legacy、refresh 轮换/沿用、UNKNOWN、双失败保值、CAS、4 线程单次续期、SG 与备份；整机 reboot 后材料、开关、BOUND/token 保持不变。
+6. **MuMu 三层 A/B 实测**：L1 真实 SOLO ExchangeToken HTTP 200，Token/RefreshToken 均存在，refresh 已轮换并写回；L2 `Result.DeviceBindStatus=BOUND`，本地 `proofUsed=true/bound=true`。L3 同账号、同模型、同 body 的 off 5/5 与 on/BOUND 5/5 均首帧 error/4011，非 4011 均为 0/5。**绑定链路和本地回退已验证，当前账号聊天 4011 未消除**；这只是当前账号 5+5 样本，不外推其它账号，也不把可控代码判为失败。
+7. **安全与范围审查**：t4 独立只读审查 `verdict=pass`；15 份 logcat 及构建/instrument 日志敏感模式 0 命中，私钥不明文进入索引或日志，只有用户显式导出的备份可能含设备私钥。未实现 P1-1/P1-2、SSE 心跳、长冷却、聊天头变更或 agent-v3；独立验证后原包开关恢复关闭。
+8. **最终 APK 与 smoke**：`build-apk.ps1` 生成 `out/TraeWork2API-0.4.74-debug.apk`（1,857,723 字节），SHA-256 `6FDEA514CB1772E8E4839DCE4ADD989EE52603DE9B20B09CD452D30C12B70A5F`；安装到 `emulator-5554` 后设备包哈希一致，版本 0.4.74/78，冷启动无 FATAL/自检失败，开关实际为关闭，`/healthz` 200/ok、`/v1/models` 200/24 个模型。详见 `out/release-0.4.74.md`。
+
+## [0.4.73] - 2026-12-22
+`versionName` 0.4.72 → **0.4.73**、`versionCode` 76 → **77**。
+
+本版只实施冻结的 P0：设备身份自检与口径、全账号冷却兜底、4011 失败观测；不宣称已经消除 4011 的全部病因。
+
+1. **P0-1 自检与口径**（`TraeUpstream.kt` / `LocalFakeServer.kt`）：`deviceIdFor` 的既有派生算法、固定向量和所有现有 uid 的输出保持不变；拼聊天头与自检共用保守生成域校验，接受 `2^52-2`、不把 `2^52-1` 纳入生成域。该边界只是本地保守策略，不是已测得的上游精确阈值。补空 uid 同时省略 `X-Uid` / `X-Device-Id`、`3004/4017 → COOLDOWN`、`4008/cancelled → FAIL_FAST` 自检；注释改为「非法设备形状是已确认诱因之一，合法身份仍可能 4011」。
+2. **P0-2 全冷却 429 兜底**（`LocalFakeServer.kt` / `Gateway.kt`）：新增账号总数/非冷却数口径，不再把 0 个可用账号伪记为 1。账号存在但全部冷却时，在取凭证、`streamingChat` 和任何下游响应头之前直接返回 `application/json` HTTP 429、`error.code=rate_limit`；stream/non-stream 一致，上游与用量记账均为 0，不再继续使用 demoted 当前号。无账号仍走原占位回复，冷却结束后恢复转发。
+3. **P0-3 4011 观测**（`TraeUpstream.kt` / `LocalFakeServer.kt`）：失败/重试日志记录 `region`、`uid`、`model`、`attempt`、`channel`、`code`、`choices`、`cooldownDecision`、`firstByteMs`、`totalMs`，区分 HTTP 与 SSE 4011；删除聊天 HTTP 错误正文日志，不记录 token、refreshToken、prompt、DeviceProof 或完整设备私密材料。
+4. **范围保持不变**：既有单账号 1 路/多账号每号 2 路、首字节前一次换号、choices 后不重放、取消释放名额均不变；未加入账号×模型冷却、传输退避、DeviceProof、SSE 心跳、30 分钟长冷却或版本头拆分。
+5. **独立验证与审查**：真实 `Gateway` / `LocalFakeServer` + 确定性 loopback fake upstream 验证成功 stream/non-stream、DONE/usage 单次、choices 后 4011/interrupted 零重放、排队与活跃取消、名额释放、全冷却 429/上游 0、无账号占位与恢复；独立代码审查 verdict=pass，无 blocker/high 或返工项。
+6. **观测口径**：`cooldownDecision` 只是 `classifyUpstreamError` 的错误分类结果，不代表已实际执行冷却/换号；choices=true 时实际 failover=0。`firstByteMs` 在内层表示首次转换帧、外层表示首次下游帧，不是统一的网络 TTFB。
+7. **live 边界**：现场唯一 CN 账号在两个模型及冷却恢复后仍自然 SSE 4011；本 App 的分类、全冷却 429、完整脱敏日志和不重复记账均验证正确。真实成功 live、多账号与 SG 未覆盖，不能据此宣称 4011 根因已彻底修复。
+8. **最终产物 smoke**：`build-apk.ps1` 生成 `out/TraeWork2API-0.4.73-debug.apk`，SHA-256 `ADA56E0B5352D692E6B6E589F0F050AACF360CFF780DB4C75960C0A1F7898E0F`；设备安装包哈希一致、版本 0.4.73/77，冷启动无崩溃或自检失败，`/healthz` 200/ok、`/v1/models` 200/24 个模型。详见 `out/release-0.4.73.md`。
+
 ## [0.4.72] - 2026-12-19
 `versionName` 0.4.71 → **0.4.72**、`versionCode` 75 → **76**。
 

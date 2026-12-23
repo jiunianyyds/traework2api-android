@@ -845,6 +845,30 @@ object TraeAuthStore {
     private fun accessKey(uid: String) = "trae_acc_${uid}_access"
     private fun refreshKey(uid: String) = "trae_acc_${uid}_refresh"
 
+    /** 0.4.74 遗留的 DeviceProof 键（代码已删，仅剩持久化数据需清理）。 */
+    private val LEGACY_DP_KEY = Regex("^trae_acc_\\d{5,25}_dp_(state|machine|public|private)$")
+
+    /** 仅键名判定：是否旧 DeviceProof 残留 / 实验开关（纯逻辑，自检直调）。 */
+    internal fun isLegacyDeviceProofKey(key: String): Boolean =
+        key == "cn_device_proof_experiment" || LEGACY_DP_KEY.matches(key)
+
+    /**
+     * 幂等清理 0.4.74 遗留的 DeviceProof 数据（0.4.81）：删除
+     * `trae_acc_<uid>_dp_{state,machine,public,private}` 与 `cn_device_proof_experiment`；
+     * 不动 `trae_accounts` / `trae_active_uid` / access / refresh / 其它任何设置键，
+     * 不触碰其他 SharedPreferences 文件。命中键在同一事务 commit；无命中不写盘。
+     *
+     * @return 实际删除的键数（第二次调用返回 0）。
+     */
+    fun cleanupLegacyDeviceProof(context: Context): Int = synchronized(indexLock) {
+        val p = prefs(context)
+        val hits = p.all.keys.filter { isLegacyDeviceProofKey(it) }
+        if (hits.isEmpty()) return 0
+        val e = p.edit()
+        hits.forEach { e.remove(it) }
+        if (e.commit()) hits.size else 0
+    }
+
     private fun readIndex(context: Context): List<AccountMeta> {
         val raw = prefs(context).getString(KEY_INDEX, null) ?: return emptyList()
         return try {
@@ -1204,6 +1228,29 @@ object TraeAuthStore {
             val sorted = listOf(a, b, c).sortedByDescending { it.createdAt }
             check(sorted.map { it.uid } == listOf("c", "a", "b")) {
                 "自检失败：createdAt 排序应把有值的排前、0 值保持原顺序，得到 ${sorted.map { it.uid }}"
+            }
+        }
+
+        // 旧 DeviceProof 键清理（0.4.81）：正例 5 键必须命中，反例（账号/token/相似键）绝不误删。
+        run {
+            check(isLegacyDeviceProofKey("cn_device_proof_experiment")) {
+                "自检失败：实验开关 cn_device_proof_experiment 应命中清理"
+            }
+            listOf("state", "machine", "public", "private").forEach { suffix ->
+                check(isLegacyDeviceProofKey("trae_acc_3695871032827027_dp_$suffix")) {
+                    "自检失败：trae_acc_<uid>_dp_$suffix 应命中清理"
+                }
+            }
+            check(isLegacyDeviceProofKey("trae_acc_12345_dp_state")) { "自检失败：5 位 uid 也应命中" }
+            listOf(
+                "trae_accounts", "trae_active_uid", "local_api_key",
+                "trae_acc_3695871032827027_access", "trae_acc_3695871032827027_refresh",
+                "trae_acc_12345_dp_stateX", "trae_acc_abc_dp_state", "trae_acc_1234_dp_state",
+                "trae_acc_12345678901234567890123456_dp_state",
+            ).forEach { k ->
+                check(!isLegacyDeviceProofKey(k)) {
+                    "自检失败：$k 不应被当作旧 DeviceProof 键清理"
+                }
             }
         }
     }

@@ -67,6 +67,8 @@ class MainActivity : Activity() {
          */
         private const val MAX_IMPORT_BYTES = 1_048_576L
         private const val SIXTY_MINUTES_SEC = 3600L
+        /** 当前账号卡签到按钮遇 9074 时与批量签到一致：等 2 秒重试一次。 */
+        private const val CHECKIN_9074_RETRY_MS = 2_000L
         /** 模型页刷新按钮文案：空状态卡与工具条共用同一份，改一处两边同步。 */
         private const val REFRESH_MODELS_LABEL = "刷新"
 
@@ -265,12 +267,18 @@ class MainActivity : Activity() {
         ModelsRepo.selfCheck()
         // 模型排序自检：官方顺序原样、名称 A-Z、倍率从少到多（排错会让用户按错的顺序挑模型）。
         modelSortSelfCheck()
+        // 账号详情签到奖励自检：不得写死 +100，无真实值时不显示数字。
+        accountDetailSelfCheck()
+        // 一键签到按钮自检：全部账号已签时禁用，文案明确。
+        batchCheckinSelfCheck()
         // 装入磁盘模型缓存（必须在 selfCheck 之后、任何 /v1/models 请求之前）：
         // 客户端在 App 刚重启、还没手动刷模型时也能拉到上次刷到的清单。
         ModelsRepo.init(this)
         // 恢复上次选择的区域：不恢复的话重启后会回落 CN，
         // 国际服 token 就会被发到国内服 host（实测 401/1001 或 4001）。
         TraeRegion.load(this)
+        // 清理 0.4.74 遗留的 DeviceProof dp_* 键与实验开关（幂等；账号/token/其它设置不动）。
+        TraeAuthStore.cleanupLegacyDeviceProof(this)
         // 但**当前账号自带的区域才是权威**：它可能和上次手动选的区域不一致
         // （例：手动选了国服、当前账号却是国际服）→ 必须以账号为准。
         TraeAuthStore.syncRegionToActiveAccount(this)
@@ -306,7 +314,12 @@ class MainActivity : Activity() {
         val root = FrameLayout(this).apply { fitsSystemWindows = true }
         root.addView(AuroraBackground(this), FrameLayout.LayoutParams(-1, -1))
 
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            // 底部留出胶囊导航带（56 + 24dp）：内容视口止于导航胶囊上沿，
+            // 滚动内容不再绘制/接收触摸到导航区域（0.4.81 账号页「账号设置」误触模型 Tab）。
+            setPadding(0, 0, 0, dp(Tokens.NAV_HEIGHT + Tokens.NAV_BOTTOM_MARGIN))
+        }
         root.addView(col, FrameLayout.LayoutParams(-1, -1))
 
         // 顶部栏：大标题 + 副标题（tokens.css .topbar；无分隔线，层次由玻璃卡承担）。
@@ -1217,6 +1230,69 @@ class MainActivity : Activity() {
     }
 
     /**
+     * 账号详情「积分」行自检（0.4.81）：签到奖励只能来自真实 credits，绝不写死 +100；
+     * 无记录/未签/credits<=0 不追加金额。
+     */
+    private fun accountDetailSelfCheck() {
+        val signed = TraeUpstream.CheckinStatus(checkedIn = true, credits = 150L, enable = true)
+        check(checkinRewardOf(true, signed, false, null, "u1") == 150L) {
+            "自检失败：当前账号已签应显示真实 credits=150"
+        }
+        check(checkinRewardOf(true, signed.copy(credits = 0L), false, null, "u1") == null) {
+            "自检失败：credits=0 不应显示奖励"
+        }
+        check(checkinRewardOf(true, signed.copy(credits = -1L), false, null, "u1") == null) {
+            "自检失败：credits=-1 不应显示奖励"
+        }
+        check(checkinRewardOf(false, null, false, null, "u1") == null) {
+            "自检失败：无批量记录的非当前账号不应有奖励"
+        }
+        val batch = BatchCheckin.BatchResult(
+            listOf(BatchCheckin.PerAccount("u2", "乙", "already", 100L, "")), "2026-01-01",
+        )
+        check(checkinRewardOf(false, null, true, batch, "u2") == 100L) {
+            "自检失败：非当前账号今日批量 already 应取真实 credits=100"
+        }
+        check(checkinRewardOf(false, null, false, batch, "u2") == null) {
+            "自检失败：非今天的批量记录不应显示奖励"
+        }
+        check(checkinRewardOf(false, null, true, batch, "u3") == null) {
+            "自检失败：批量记录里没有的账号不应显示奖励"
+        }
+        check(accountCreditLine(1200L, "今日已签", 150L) == "1,200 · 今日已签 +150") {
+            "自检失败：真实奖励应拼在签到标签后"
+        }
+        check(accountCreditLine(1200L, "今日已签", null) == "1,200 · 今日已签") {
+            "自检失败：无奖励时只显示签到标签，不显示数字"
+        }
+        check(accountCreditLine(1200L, "—", 100L) == "1,200") {
+            "自检失败：无签到状态时不应凭空补奖励/状态"
+        }
+        check(accountCreditLine(null, "今日已签", 150L) == "—") {
+            "自检失败：余额未知时仍应显示破折号"
+        }
+    }
+
+    /** 一键签到按钮自检：仅忙碌时禁用；全部已签或未跑过都保持可点，由签到逻辑逐个查状态后跳过已签。 */
+    private fun batchCheckinSelfCheck() {
+        check(batchCheckinButtonState(3, 3, 0, false) == ("一键签到全部账号" to true)) {
+            "自检失败：全部已签时按钮仍应可点击"
+        }
+        check(batchCheckinButtonState(3, 1, 2, false) == ("补齐剩余账号" to true)) {
+            "自检失败：部分已签应显示补齐剩余账号且可点"
+        }
+        check(batchCheckinButtonState(3, 0, 3, false) == ("一键签到全部账号" to true)) {
+            "自检失败：今天未跑过应显示一键签到全部账号且可点"
+        }
+        check(batchCheckinButtonState(3, 0, 3, true) == ("签到中…" to false)) {
+            "自检失败：busy 应显示签到中并禁用"
+        }
+        check(batchCheckinButtonState(0, 0, 0, false) == ("一键签到全部账号" to true)) {
+            "自检失败：无账号时不由按钮禁用拦截"
+        }
+    }
+
+    /**
      * 可切换账号（排除当前账号）按模式排序，置顶恒在最前。
      *
      * `sortedByDescending` 是稳定排序：`createdAt` / `lastUsedAt` 为 0 的历史账号排在
@@ -1719,9 +1795,12 @@ class MainActivity : Activity() {
             // 算进去会显示 `+0`，读起来像"今天领了 0 分"。
             if (stats.claimed > 0) addView(chipOk("+${stats.claimed}"), lp(-2, -2, start = 8))
         })
+        val (batchLabel, batchEnabled) =
+            batchCheckinButtonState(supported, doneToday, stats.pending, BatchCheckin.busy.get())
         val batchBtn = glassButton(
-            if (BatchCheckin.busy.get()) "签到中…" else if (doneToday in 1 until supported) "补齐剩余账号" else "一键签到全部账号",
+            batchLabel,
             style = BtnStyle.PRIMARY,
+            enabled = batchEnabled,
         ) { runBatchCheckin() }
         card.addView(batchBtn, top(Tokens.SPACE_3))
         // 国际服跳过说明（有国际服账号才出现，不占空间）
@@ -1784,6 +1863,7 @@ class MainActivity : Activity() {
      */
     private fun runBatchCheckin() {
         if (TraeAuthStore.activeUid(this) == null) { toast("未登录 Trae，请先登录"); return }
+        if (BatchCheckin.busy.get()) { toast("签到正在进行中…"); return }
         if (!BatchCheckin.busy.compareAndSet(false, true)) { toast("签到正在进行中…"); return }
         toast("开始批量签到…")
         thread(name = "checkin-batch") {
@@ -2526,6 +2606,16 @@ class MainActivity : Activity() {
     // 账号二级页（对齐设计稿 account-detail.html / account-more.html）
     // ------------------------------------------------------------------
 
+    /**
+     * 账号详情「积分」行文案：余额未知仍显示 —；有签到标签时拼标签；
+     * 奖励只在真实值 >0 时追加（绝不出现 +0 / 虚构 +100）。
+     */
+    private fun accountCreditLine(balance: Long?, checkinLabel: String, reward: Long?): String {
+        val base = balance?.let { formatNumber(it) } ?: "—"
+        if (balance == null || checkinLabel == "—") return base
+        return base + " · " + checkinLabel + (reward?.takeIf { it > 0 }?.let { " +$it" } ?: "")
+    }
+
     /** 账号详情：KV 表 + 切换/签到/删除 + 最近调用（设计稿 account-detail.html）。 */
     private fun accountDetailPage(meta: TraeAuthStore.AccountMeta): View = scroll {
         val isActive = meta.uid == TraeAuthStore.activeUid(this@MainActivity)
@@ -2535,11 +2625,14 @@ class MainActivity : Activity() {
             isActive && accountCheckin != null && !accountCheckin!!.enable -> "未开放"
             else -> "—"
         }
+        val reward = checkinRewardOf(
+            isActive, accountCheckin,
+            BatchCheckin.lastRunToday(this@MainActivity), BatchCheckin.lastResults(this@MainActivity), meta.uid,
+        )
         addView(glassCard(topMargin = 2) {
             addView(labelValue("UID", meta.uid, monoValue = true), top(0))
             addView(labelValue("区域", "${regionLabel(meta.region)}（${meta.region.id.uppercase()}）"), top(6))
-            addView(labelValue("积分", (balance?.let { formatNumber(it) } ?: "—") +
-                (if (checkinLabel != "—" && balance != null) " · $checkinLabel +100" else "")), top(6))
+            addView(labelValue("积分", accountCreditLine(balance, checkinLabel, reward)), top(6))
             addView(labelValue("积分到期", creditExpiryText(meta.uid)), top(6))
             addView(labelValue("Token", tokenRenewLabel(meta.expiresAt), colorValue =
                 if (meta.expiresAt > 0 && tokenRenewLabel(meta.expiresAt) == "有效") "success" else null), top(6))
@@ -2691,6 +2784,23 @@ class MainActivity : Activity() {
                 // 监测器每 30 秒回调一次，只改这一行文字（重建页面会把滚动位置弹回去）
                 monitorApply = { statusView.text = monitorStatusText(); Motion.fadeState(statusView) }
             }.let { it.setPadding(0, dp(10), 0, 0); it })
+        })
+
+        // ---- 转发选号 ----
+        addView(sectionRow("转发选号", 0))
+        addView(glassCard(topMargin = 0) {
+            val tempOn = Gateway.isTempSelectEnabled(this@MainActivity)
+            addView(toggleRow("请求前临时选号", "当前号无空闲或冷却时，临时用空闲国服号，不改当前账号", tempOn) {
+                val next = !Gateway.isTempSelectEnabled(this@MainActivity)
+                Gateway.setTempSelectEnabled(this@MainActivity, next)
+                toast(if (next) "请求前临时选号已开启" else "请求前临时选号已关闭")
+            })
+            val failoverOn = Gateway.isFailoverEnabled(this@MainActivity)
+            addView(toggleRow("失败后自动换号", "上游失败且未出正文时，冷却并切换到其它账号", failoverOn) {
+                val next = !Gateway.isFailoverEnabled(this@MainActivity)
+                Gateway.setFailoverEnabled(this@MainActivity, next)
+                toast(if (next) "失败后自动换号已开启" else "失败后自动换号已关闭")
+            }, top(Tokens.SPACE_2))
         })
 
         // ---- 备份 ----
@@ -3890,7 +4000,12 @@ class MainActivity : Activity() {
                 } else if (known?.enable == false) {
                     Triple(known, null, null as Long?)
                 } else {
-                    val code = TraeUpstream.claimCheckin(cred.accessToken, cred.uid, cred.region)
+                    var code = TraeUpstream.claimCheckin(cred.accessToken, cred.uid, cred.region)
+                    if (code == 9074) {
+                        android.util.Log.w("MainActivity", "当前账号签到返回 9074，等待 ${CHECKIN_9074_RETRY_MS}ms 重试")
+                        Thread.sleep(CHECKIN_9074_RETRY_MS)
+                        code = TraeUpstream.claimCheckin(cred.accessToken, cred.uid, cred.region)
+                    }
                     // 签到后重查积分与状态：拿到最新余额，同时把按钮切成「今日已签到」
                     val u = TraeUpstream.fetchUsageDetail(cred.accessToken, cred.uid, cred.region)?.balance
                     val after = TraeUpstream.fetchCheckin(cred.accessToken, cred.uid, cred.region)
@@ -3932,7 +4047,7 @@ class MainActivity : Activity() {
                         // 9074 = 上游判"操作太过频繁"。参考 trae-mate（trae_instance.rs:111）：
                         // **多账号共用同一设备 id 领取**就会撞上它。走到这里说明重查后仍未签
                         // （重查已签会被上面 after.checkedIn 分支拦下并报「今日已签到」）。
-                        code == 9074 -> "签到未生效：上游判定操作过于频繁（code=9074），请稍后再试"
+                        code == 9074 -> "签到未生效：上游判定操作过于频繁（code=9074），已自动重试一次，请稍后再试"
                         else -> "签到未生效（code=$code），今日未签到"
                     }
                 )
@@ -4174,14 +4289,18 @@ class MainActivity : Activity() {
     // 改样式只改这一段；尺寸走 Tokens（tokens.css），颜色走 AppStyle 语义名。
     // ------------------------------------------------------------------
 
-    /** 滚动容器：内边距 = 页边距 20dp；底部留出胶囊高度 + 距底 + 余量（滚到底不被胶囊压住）。 */
+    /**
+     * 滚动容器：内边距 = 页边距 20dp；底部只留 SPACE_4。
+     * 胶囊导航带的避让已由外层 col 的底部 padding 提供（视口止于导航上沿，0.4.81），
+     * 内层再留 80dp 会形成双重留白。
+     */
     private fun scroll(build: LinearLayout.() -> Unit): ScrollView {
         val sv = ScrollView(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(
                 dp(Tokens.PAGE_PAD_H), dp(Tokens.PAGE_PAD_TOP), dp(Tokens.PAGE_PAD_H),
-                dp(Tokens.NAV_HEIGHT + Tokens.NAV_BOTTOM_MARGIN + Tokens.SPACE_4)
+                dp(Tokens.SPACE_4)
             )
             build()
         }
@@ -4828,4 +4947,44 @@ private class NestedListScroll @JvmOverloads constructor(
         }
         return super.onInterceptTouchEvent(ev)
     }
+}
+
+/**
+ * 账号详情签到奖励的真实值（0.4.81）：当前账号已签取实时 `credits`；否则取今天批量结果里
+ * 该 uid 的 `ok/already` 记录；`credits<=0`、无记录、未签 → null。绝不写死 +100。
+ */
+internal fun checkinRewardOf(
+    isActive: Boolean,
+    activeStatus: TraeUpstream.CheckinStatus?,
+    ranToday: Boolean,
+    last: BatchCheckin.BatchResult?,
+    uid: String,
+): Long? {
+    if (isActive && activeStatus?.checkedIn == true) {
+        activeStatus.credits.takeIf { it > 0 }?.let { return it }
+    }
+    if (ranToday && last != null) {
+        last.results.firstOrNull { it.uid == uid && (it.status == "ok" || it.status == "already") }
+            ?.credits?.takeIf { it > 0 }?.let { return it }
+    }
+    return null
+}
+
+/**
+ * 一键签到按钮的文案与可用性：恢复原可重复点击版本——只有正在签到（busy）时禁用并显示「签到中…」；
+ * 全部已签也保持「一键签到全部账号」可点，由签到流程逐个先查签到状态：已签跳过、未签再签到，
+ * 避免“刚批量签完又新增账号却无法再次点击”。
+ */
+internal fun batchCheckinButtonState(
+    supported: Int,
+    doneToday: Int,
+    pending: Int,
+    busy: Boolean,
+): Pair<String, Boolean> {
+    val label = when {
+        busy -> "签到中…"
+        doneToday in 1 until supported && pending > 0 -> "补齐剩余账号"
+        else -> "一键签到全部账号"
+    }
+    return label to !busy
 }

@@ -280,7 +280,7 @@ object TraeAuthApi {
         Log.i(TAG, "token 临近/已过期，触发续期 (uid=${cred.uid}, region=${cred.regionId}, exp=${cred.expiresAt})")
         if (cred.refreshToken.isBlank()) {
             Log.w(TAG, "无 refreshToken，无法续期")
-            return cred.accessToken.takeIf { it.isNotBlank() }
+            return fallbackTokenIfValid(cred.accessToken, cred.expiresAt)
         }
         // 显式传该账号自己的区域：换 token 的 host 由账号决定，与全局状态无关
         val ex = exchangeToken(cred.refreshToken, cred.region)
@@ -325,12 +325,12 @@ object TraeAuthApi {
             return@locked c.accessToken
         }
         // 进锁后再判一次：这几十毫秒里别人可能已经换过了（否则会白烧一个 refresh）
-        if (c.refreshToken.isBlank()) return@locked c.accessToken.takeIf { it.isNotBlank() }
+        if (c.refreshToken.isBlank()) return@locked fallbackTokenIfValid(c.accessToken, c.expiresAt)
         val ex = try {
             exchangeToken(c.refreshToken, c.region)   // 显式传区域，不读全局
         } catch (e: Exception) {
             Log.w(TAG, "账号 $uid 续期失败: ${e.javaClass.simpleName}: ${e.message}")
-            return@locked c.accessToken.takeIf { it.isNotBlank() }
+            return@locked fallbackTokenIfValid(c.accessToken, c.expiresAt)
         }
         val nc = c.copy(
             accessToken = ex.accessToken,
@@ -349,6 +349,13 @@ object TraeAuthApi {
         if (expiresAt == null || expiresAt <= 0) return true
         return System.currentTimeMillis() / 1000 + skewSec >= expiresAt
     }
+
+    /**
+     * 续期失败的兜底：旧 access token 只有在**实际尚未过期**时才可继续用。
+     * 不能用「非空」当可用判据 —— 已过期 token 返回给调用方只会把 401/403 伪装成网络失败。
+     */
+    internal fun fallbackTokenIfValid(accessToken: String, expiresAt: Long?): String? =
+        accessToken.takeIf { it.isNotBlank() && !expiredWithin(expiresAt, 0L) }
 
     /**
      * 自检 [expiredWithin] 的边界。
@@ -373,6 +380,11 @@ object TraeAuthApi {
         check(expiredWithin(now + 60, skew)) { "自检失败：skew 内的 exp 应判为需续期" }
         // 远离 skew → 不该续期（否则每请求都轮换 refresh）
         check(!expiredWithin(now + skew + 60, skew)) { "自检失败：skew 外的 exp 不应判为续期" }
+        // 续期失败兜底：只有真正未过期的旧 token 才能返回；过期/空值必须返回 null
+        check(fallbackTokenIfValid("tok", now + 60) == "tok") { "自检失败：未过期旧 token 应可兜底" }
+        check(fallbackTokenIfValid("tok", now - 1) == null) { "自检失败：已过期旧 token 不得返回" }
+        check(fallbackTokenIfValid("tok", 0L) == null) { "自检失败：exp 未知的旧 token 不得返回" }
+        check(fallbackTokenIfValid("", now + 60) == null) { "自检失败：空 access token 不得返回" }
 
         // 登录链接是**现在唯一的登录方式**（内置 WebView 窗已移除），
         // 它坏了 = 用户彻底进不去，所以钉住关键字段。

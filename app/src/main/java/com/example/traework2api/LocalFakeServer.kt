@@ -76,6 +76,10 @@ class LocalFakeServer(initialApiKey: String) {
     @Volatile
     var usableAccountCountProvider: (() -> Int)? = null
 
+    /** 已配置账号总数（含冷却中的账号）；与可用数一起区分“无账号”和“全冷却”。 */
+    @Volatile
+    var accountCountProvider: (() -> Int)? = null
+
     /**
      * 请求发出前的选号器：当前账号没有空闲槽位时，优先返回有空闲槽位的其它账号；
      * 全部满载则返回排队人数更少的账号；返回 null 表示保持当前账号。
@@ -162,6 +166,26 @@ class LocalFakeServer(initialApiKey: String) {
             check(retryableUpstreamError("http:401")) { "自检失败：401 应换号" }
             check(retryableUpstreamError("solo:http:429")) { "自检失败：429 应冷却换号" }
             check(classifyUpstreamError("solo:4011") == UpstreamAction.COOLDOWN) { "自检失败：直连 4011 限流应冷却换号" }
+            check(classifyUpstreamError("solo:3004") == UpstreamAction.COOLDOWN) { "自检失败：3004 应冷却换号" }
+            check(classifyUpstreamError("solo:4017") == UpstreamAction.COOLDOWN) { "自检失败：4017 应冷却换号" }
+            check(classifyUpstreamError("solo:4008") == UpstreamAction.FAIL_FAST) { "自检失败：4008 应快速失败" }
+            check(classifyUpstreamError("cancelled") == UpstreamAction.FAIL_FAST) { "自检失败：取消不应换号" }
+            check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
+            check(!shouldRejectAllCooling(0, 0)) { "自检失败：无账号不应误走全冷却 429" }
+            check(!shouldRejectAllCooling(2, 1)) { "自检失败：冷却结束后应恢复转发" }
+            check(!shouldRejectAllCooling(null, 0)) { "自检失败：账号数未知时不应误判全冷却" }
+            run {
+                val server = LocalFakeServer("sk-test")
+                val bytes = java.io.ByteArrayOutputStream()
+                server.writeAllCooling(bytes)
+                val raw = bytes.toString(Charsets.UTF_8.name())
+                val split = raw.indexOf("\r\n\r\n")
+                check(raw.startsWith("HTTP/1.1 429 ") && raw.contains("Content-Type: application/json") && split > 0) {
+                    "自检失败：全冷却必须先返回 JSON 429，而不是提前写 SSE 200"
+                }
+                val error = JSONObject(raw.substring(split + 4)).getJSONObject("error")
+                check(error.getString("code") == "rate_limit") { "自检失败：全冷却错误码应为 rate_limit" }
+            }
             check(retryableUpstreamError("http:503")) { "自检失败：5xx 应换号" }
             check(retryableUpstreamError("solo:exception:IOException")) { "自检失败：非数字错误码应保守换号" }
             check(!retryableUpstreamError("http:400")) { "自检失败：400 是请求本身的问题，换谁都一样，不该换号" }
@@ -314,7 +338,60 @@ class LocalFakeServer(initialApiKey: String) {
                 check(!worker.isAlive) { "自检失败：断开检测自检超时" }
                 failure?.let { throw it }
             }
+
+            // 模型门（0.4.81）：目录已加载时非法/未知 model 必须本地 400，不能进上游
+            // （上游回 4011/4001 会触发 10 分钟账号冷却）；缺失 model 回落目录内首项。
+            run {
+                val catalog = JSONArray()
+                for (i in 0 until 25) {
+                    catalog.put(JSONObject().put("id", if (i == 0) "doubao-seed-2.2-turbo" else "model-$i"))
+                }
+                val blank = JSONObject().put("model", "  ")
+                check(resolveChatModelOrError(blank, catalog) == null &&
+                    blank.getString("model") == "doubao-seed-2.2-turbo") {
+                    "自检失败：缺失 model 应回落到目录内首项"
+                }
+                val unknown = JSONObject().put("model", "no-such-model-xyz")
+                val unknownErr = resolveChatModelOrError(unknown, catalog)
+                val ue = unknownErr?.optJSONObject("error")
+                check(ue != null && ue.optString("code") == "model_not_found" &&
+                    ue.optString("type") == "api_error" && ue.optString("message").contains("当前目录 25 个") &&
+                    unknown.optString("model") == "no-such-model-xyz") {
+                    "自检失败：未知 model 应本地 400 model_not_found，且不改写原请求，得到 $unknownErr"
+                }
+                val bad = JSONObject().put("model", "bad\"name")
+                val badErr = resolveChatModelOrError(bad, catalog)
+                check(badErr?.optJSONObject("error")?.optString("code") == "invalid_model") {
+                    "自检失败：非法形状 model 应本地 400 invalid_model"
+                }
+                val emptyErr = resolveChatModelOrError(JSONObject().put("model", "glm-5.3"), JSONArray())
+                check(emptyErr?.optJSONObject("error")?.optString("code") == "model_catalog_not_ready") {
+                    "自检失败：空目录应本地 400 model_catalog_not_ready"
+                }
+                // 被拒不污染后续请求：同一目录下合法模型仍解析为自身
+                val ok = JSONObject().put("model", "model-7")
+                check(resolveChatModelOrError(ok, catalog) == null && ok.getString("model") == "model-7") {
+                    "自检失败：拒绝路径不应污染后续合法请求"
+                }
+            }
         }
+
+        /**
+         * 模型门（纯逻辑，自检直调）：把 [src] 的 model 解析为当前目录内有效 id 并写回。
+         * 成功返回 null；被拒时返回 OpenAI 错误体（调用方以 HTTP 400 返回，不进上游）。
+         */
+        internal fun resolveChatModelOrError(
+            src: JSONObject,
+            catalog: JSONArray = ModelsRepo.current(),
+        ): JSONObject? = when (val r = TraeUpstream.resolveModel(src.optString("model", ""), catalog)) {
+            is TraeUpstream.ModelResolution.Ok -> { src.put("model", r.model); null }
+            is TraeUpstream.ModelResolution.Rejected -> openAIError(r.code, r.message)
+        }
+
+        /** OpenAI 形状的错误体。**status 不进 body**：它由 HTTP 状态行承载（调用方传）。 */
+        private fun openAIError(code: String, msg: String): JSONObject =
+            JSONObject().put("error",
+                JSONObject().put("message", msg).put("type", "api_error").put("code", code))
 
         /**
          * 盯住客户端连接：请求体读完后，客户端点“取消/停止”会关闭 TCP 连接，
@@ -376,6 +453,10 @@ class LocalFakeServer(initialApiKey: String) {
         /** 老签名保留：语义 = 分类结果不是 FAIL_FAST。细粒度处置用 [classifyUpstreamError]。 */
         internal fun retryableUpstreamError(err: String): Boolean =
             classifyUpstreamError(err) != UpstreamAction.FAIL_FAST
+
+        /** null 表示状态读取失败，保守放行；0 个已配置账号不是全冷却。 */
+        internal fun shouldRejectAllCooling(totalAccounts: Int?, usableAccounts: Int?): Boolean =
+            totalAccounts != null && usableAccounts != null && totalAccounts > 0 && usableAccounts == 0
 
         /**
          * 单请求体上限。**不是可调项，是安全边界**：
@@ -754,6 +835,36 @@ class LocalFakeServer(initialApiKey: String) {
                         )
                         return
                     }
+                    // 模型门（0.4.81）：鉴权并解析 JSON body 后、取凭证/全冷却判断/写 SSE 头之前，
+                    // 把 model 解析为当前模型目录内的 id；非法/未知/空目录直接本地 400，
+                    // 不调 chatStream/failoverProvider/CreditMonitor.markCooldown，也不记用量/排队。
+                    val src = try {
+                        JSONObject(body)
+                    } catch (_: org.json.JSONException) {
+                        writeJson(out, 400, openAIError("invalid_request_error", "请求体不是合法 JSON"))
+                        return
+                    }
+                    resolveChatModelOrError(src)?.let { err ->
+                        val e = err.getJSONObject("error")
+                        android.util.Log.w(TAG, "← 400 模型门拒绝（未转发上游）: ${e.optString("code")} ${e.optString("message")}")
+                        writeJson(out, 400, err)
+                        return
+                    }
+                    // 在取凭证和写任何响应头之前识别全冷却：stream 请求也只能收到 JSON 429，
+                    // 不得提前写 SSE 200，更不能继续使用 demoted 当前号打上游。
+                    val totalAccounts = try { accountCountProvider?.invoke() } catch (e: Exception) {
+                        android.util.Log.w(TAG, "取账号总数失败: ${e.javaClass.simpleName}: ${e.message}")
+                        null
+                    }
+                    val usableAccounts = try { usableAccountCountProvider?.invoke() } catch (e: Exception) {
+                        android.util.Log.w(TAG, "取可用账号数失败: ${e.javaClass.simpleName}: ${e.message}")
+                        null
+                    }
+                    if (shouldRejectAllCooling(totalAccounts, usableAccounts)) {
+                        android.util.Log.w(TAG, "本地路由：所有账号均在冷却中，返回 429，未调用上游")
+                        writeAllCooling(out)
+                        return
+                    }
                     // 每次请求都问一次「当下有效」的凭证：服务长驻，token 会过期，
                     // 靠启动时快照的那一个迟早变 401（见 credProvider 注释）。
                     val fresh = try { credProvider?.invoke() } catch (e: Exception) {
@@ -762,13 +873,12 @@ class LocalFakeServer(initialApiKey: String) {
                     }
                     if (fresh == null || fresh.accessToken.isBlank()) {
                         // 假回复也记一笔用量（0 token、ok）：否则"发了请求但记录页空空如也"，
-                        // 用户没法区分"请求没到达"和"没登录走了假回复"。model 取请求里的
-                        // 原始 model（还没进 prepareBody，非法名也不经这里）。
-                        val req = try { org.json.JSONObject(body) } catch (_: Exception) { JSONObject() }
-                        val fakeModel = req.optString("model", "").ifBlank { "trae-default" }
+                        // 用户没法区分"请求没到达"和"没登录走了假回复"。model 取模型门解析后
+                        // 的目录内 id（src 已写入，非法/未知已在上方 400 返回）。
+                        val fakeModel = src.optString("model", "").ifBlank { "trae-default" }
                         // stream 必须真的分流：客户端默认都是流式，回一个整体 JSON 会让它
                         // 卡在"等待回复"或直接解析失败（Content-Type 对不上）。
-                        val wantStream = req.optBoolean("stream", false)
+                        val wantStream = src.optBoolean("stream", false)
                         usageRecorder?.invoke(fakeModel, "", null, 0, true, null)
                         if (wantStream) writeFakeStream(out, fakeModel) else writeJson(out, 200, fakeCompletion(fakeModel))
                     } else {
@@ -785,7 +895,7 @@ class LocalFakeServer(initialApiKey: String) {
                             val finished = AtomicBoolean(false)
                             watchClientDisconnect(sock, finished, cancel)
                             try {
-                                streamingChat(out, body, fresh, sock, cancel)
+                                streamingChat(out, src, fresh, sock, cancel, usableAccounts ?: 1)
                             } finally {
                                 finished.set(true)
                             }
@@ -831,19 +941,14 @@ class LocalFakeServer(initialApiKey: String) {
      */
     private fun streamingChat(
         out: OutputStream,
-        body: String,
+        src: JSONObject,
         cred: TraeAuthStore.Cred,
         sock: java.net.Socket,
         cancel: CancelSignal,
+        usableAccounts: Int,
     ) {
-        // 请求体是信任边界：空体/非法 JSON 必须回 400，绝不能让 JSONException 冒泡
-        // 到连接线程（那样会杀掉整个进程）。
-        val src = try {
-            org.json.JSONObject(body)
-        } catch (_: org.json.JSONException) {
-            writeJson(out, 400, openAIError("invalid_request_error", "请求体不是合法 JSON"))
-            return
-        }
+        // 请求体已由 handle() 解析并通过模型门（非法 JSON / 非法 / 未知 model 在进上游前
+        // 已用 400 返回）。这里不再解析，只改写转发字段。
         // ⚠️ 必须在 prepareBody **之前**读：prepareBody 会把 `stream` 原地改成 true
         //（上游只认流式），改完就看不到客户端原本要的是不是非流式了。
         val wantsStream = src.optBoolean("stream", false)
@@ -885,10 +990,6 @@ class LocalFakeServer(initialApiKey: String) {
         var attempt = 0
         val originalUid = cred.uid   // 换号失败时要还原的对象
         // 并发上限按**发起请求时**可用账号数算一次：单账号 1 路，多账号每号 2 路。
-        val usableAccounts = try { usableAccountCountProvider?.invoke() } catch (e: Exception) {
-            android.util.Log.w(TAG, "取可用账号数失败: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        } ?: 1
         val concurrencyLimit = TraeUpstream.effectiveConcurrencyLimit(usableAccounts)
         while (true) {
             // 多账号优先用空闲账号：当前号没有空闲槽位时，换一个有空槽/排队更少的号来跑本次请求。
@@ -906,10 +1007,12 @@ class LocalFakeServer(initialApiKey: String) {
             var streaming = false          // 已确认这次上游成功（出现过 choices 帧）
             var usage: org.json.JSONObject? = null
             var err: String? = null
+            var firstByteMs: Long? = null
             // 区域取**这份凭证自己的**（不是全局 current）：换号后 cur 已更新，
             // 传 cur.region 才能保证"token 与 host 同属一个区域"。
             val queueKey = Any()
             TraeUpstream.chatStream(prepared, cur.accessToken, cur.uid, cur.region, { chunk ->
+                if (firstByteMs == null) firstByteMs = System.currentTimeMillis() - t0
                 if (streaming) writeChunk(chunk)
                 else {
                     pending.add(chunk)
@@ -927,6 +1030,12 @@ class LocalFakeServer(initialApiKey: String) {
             onQueueEnd?.invoke(queueKey)
             // 客户端已取消：不换号、不记用量、不再给已断开的连接补写任何内容，尽快归还连接位。
             if (cancel.isCancelled) return
+            val totalMs = System.currentTimeMillis() - t0
+            val failureFields = err?.let {
+                TraeUpstream.failureLogFields(
+                    cur.region, cur.uid, model, attempt + 1, it, streaming, firstByteMs, totalMs,
+                )
+            }
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {
@@ -937,12 +1046,13 @@ class LocalFakeServer(initialApiKey: String) {
             } else null
 
             if (next == null) {
+                if (failureFields != null) android.util.Log.w(TAG, "转发失败 $failureFields")
                 // 收尾：把攒下的（正常情况下是错误事件）交给客户端
                 for (p in pending) writeChunk(p)
                 // 诊断用：上游是否真报缓存，看这一行就知道（有 cache 字段才会出现在原始 usage 里）。
                 // 只打 token 数，不含任何对话内容或凭证。
                 usage?.let { android.util.Log.i(TAG, "上游 usage 原始字段: $it") }
-                usageRecorder?.invoke(model, cur.uid, usage, System.currentTimeMillis() - t0, err == null, err)
+                usageRecorder?.invoke(model, cur.uid, usage, totalMs, err == null, err)
                 // 换了号却没救活 → 还原成用户原来的账号，免得每次请求都换一次、来回跳
                 if (attempt > 0 && err != null) {
                     try { failoverRollback?.invoke(originalUid) } catch (e: Exception) {
@@ -966,7 +1076,7 @@ class LocalFakeServer(initialApiKey: String) {
                 }
                 return
             }
-            android.util.Log.i(TAG, "账号 ${cur.uid} 失败(${err})，换 ${next.uid} 重试")
+            android.util.Log.i(TAG, "换号重试 $failureFields nextUid=${next.uid}")
             cur = next
             attempt++
         }
@@ -986,6 +1096,11 @@ class LocalFakeServer(initialApiKey: String) {
 
     private fun writeUnauthorized(out: OutputStream) {
         writeJson(out, 401, openAIError("invalid_api_key", "missing or invalid local API key"))
+    }
+
+    /** 流式请求也在 SSE 头之前走这里，因此两种客户端都收到普通 JSON 429。 */
+    private fun writeAllCooling(out: OutputStream) {
+        writeJson(out, 429, openAIError("rate_limit", "所有账号均在冷却中，请稍后重试"))
     }
 
     /** 未登录时的占位回复正文。给用户看的，不是给开发者看的。 */
@@ -1053,11 +1168,6 @@ class LocalFakeServer(initialApiKey: String) {
         out.write("data: [DONE]\n\n".toByteArray(Charsets.UTF_8))
         out.flush()
     }
-
-    /** OpenAI 形状的错误体。**status 不进 body**：它由 HTTP 状态行承载（调用方传）。 */
-    private fun openAIError(code: String, msg: String): JSONObject =
-        JSONObject().put("error",
-            JSONObject().put("message", msg).put("type", "api_error").put("code", code))
 
     private fun writeJson(out: OutputStream, status: Int, obj: JSONObject) {
         writeRaw(out, status, "application/json", obj.toString())

@@ -15,6 +15,10 @@ import java.util.UUID
 object Gateway {
     private const val SIXTY_MINUTES_SEC = 3600L
     private const val TAG = "Gateway"
+    private const val PREFS = "traework2api_prefs"
+    private const val KEY_TEMP_SELECT = "route_temp_select_enabled"
+    private const val KEY_FAILOVER = "route_failover_enabled"
+    private const val ROUTE_SWITCH_DEFAULT = false
 
     /**
      * 串行化「取凭证 + 续期」。refresh token 是**轮换**的：并发续期会让先换到的那个失效。
@@ -88,6 +92,29 @@ object Gateway {
      *   **绝不抛异常**：调用方是 `GatewayService.onStartCommand`，抛出去就是进程崩溃。
      */
     @Synchronized
+    private fun routePrefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** 请求前临时选号（不改 active）：默认关闭。 */
+    fun isTempSelectEnabled(ctx: Context): Boolean =
+        routePrefs(ctx).getBoolean(KEY_TEMP_SELECT, ROUTE_SWITCH_DEFAULT)
+
+    fun setTempSelectEnabled(ctx: Context, enabled: Boolean) {
+        routePrefs(ctx).edit().putBoolean(KEY_TEMP_SELECT, enabled).apply()
+    }
+
+    /** 失败后自动换号（切 active）：默认关闭。 */
+    fun isFailoverEnabled(ctx: Context): Boolean =
+        routePrefs(ctx).getBoolean(KEY_FAILOVER, ROUTE_SWITCH_DEFAULT)
+
+    fun setFailoverEnabled(ctx: Context, enabled: Boolean) {
+        routePrefs(ctx).edit().putBoolean(KEY_FAILOVER, enabled).apply()
+    }
+
+    /** 自动选号候选：只统计受支持区域（当前为国服）且未冷却的账号；国际服/未开发区域不参与选号。 */
+    internal fun isChooserCandidate(meta: TraeAuthStore.AccountMeta): Boolean =
+        meta.region.isSupported && !CreditMonitor.isDemoted(meta.uid)
+
     fun start(ctx: Context): Boolean {
         if (isRunning) return true
         val app = ctx.applicationContext
@@ -96,6 +123,8 @@ object Gateway {
         // 那时 ModelsRepo.dynamic 为 null → /v1/models 返回空表 → 客户端"获取模型失败"。
         // 这正是 v0.4.8 修过的同一个症状的残余路径。
         ModelsRepo.init(app)
+        // 无 Activity 的服务进程也要清一次 0.4.74 遗留 DeviceProof 残留（幂等；账号/token 不动）。
+        TraeAuthStore.cleanupLegacyDeviceProof(app)
         val s = LocalFakeServer(apiKey(app))
         s.usageRecorder = { model, uid, usage, ms, ok, err ->
             UsageStore.record(
@@ -136,6 +165,7 @@ object Gateway {
         // 换号会**真的切过去并持久化** —— 否则下一个请求还拿同一个死账号去撞墙。
         // 过滤 CreditMonitor 标了冷却的账号：它刚因低余额被切走，换回它只会让账号来回跳。
         s.failoverProvider = failover@{ failedUid, err ->
+            if (!isFailoverEnabled(app)) return@failover null
             // 按错误类型决定处置：限流（429）要顺手把这个账号标冷却，
             // 否则换号只是把同一个尖峰挪到另一个账号上，下一轮又选回它。
             val action = LocalFakeServer.classifyUpstreamError(err)
@@ -169,39 +199,52 @@ object Gateway {
                 }
             }
         }
-        // 本地按账号排队的动态上限：排除冷却中的账号后，只剩 1 个可用 → 每号 1 路；≥2 个 → 每号 2 路。
+        // 本地按账号排队用的可用账号数量：只统计受支持区域（国服）且未冷却的账号。
+        s.accountCountProvider = {
+            runCatching { TraeAuthStore.list(app).size }.getOrDefault(0)
+        }
         s.usableAccountCountProvider = {
             val metas = runCatching { TraeAuthStore.list(app) }.getOrDefault(emptyList())
-            metas.count { !CreditMonitor.isDemoted(it.uid) }.coerceAtLeast(1)
+            metas.count(::isChooserCandidate)
         }
         // 多账号优先选空闲账号；全部满载时选排队人数更少的账号。只取本次请求用的凭证，不切 active。
+        // 候选必须同时满足：受支持区域（当前仅国服）、未冷却、能取得非空 token；无效候选继续尝试下一个。
         s.accountChooser = choose@{ current, limit ->
+            if (!isTempSelectEnabled(app)) return@choose null
+            if (!current.region.isSupported) return@choose null
             val usable = runCatching { TraeAuthStore.list(app) }.getOrDefault(emptyList())
-                .filterNot { CreditMonitor.isDemoted(it.uid) }
+                .filter(::isChooserCandidate)
             if (usable.isEmpty()) return@choose null
             val curUsable = usable.firstOrNull { it.uid == current.uid }
             // 当前号仍可用且有空槽 → 保持当前号；当前号已冷却 → 即使只剩 1 个可用号也要切过去。
             if (curUsable != null && TraeUpstream.hasIdleSlot(current.region, current.uid, limit)) return@choose null
             val others = usable.filter { it.uid != current.uid }
             if (others.isEmpty()) return@choose null
-            val picked = others.firstOrNull { TraeUpstream.hasIdleSlot(it.region, it.uid, limit) }
-                ?: run {
-                    if (curUsable == null) {
-                        others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) }
-                    } else {
-                        val curWait = TraeUpstream.waiterCount(current.region, current.uid)
-                        val best = others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) } ?: return@run null
-                        if (TraeUpstream.waiterCount(best.region, best.uid) < curWait) best else null
-                    }
-                } ?: return@choose null
-            val token = try {
-                TraeAuthApi.validTokenForUid(app, picked.uid, SIXTY_MINUTES_SEC)
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "可用账号 ${picked.uid} 取 token 失败: ${e.javaClass.simpleName}: ${e.message}")
-                null
+            val idle = others.filter { TraeUpstream.hasIdleSlot(it.region, it.uid, limit) }
+            val candidates = if (idle.isNotEmpty()) idle else when {
+                curUsable == null -> listOfNotNull(
+                    others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) },
+                )
+                else -> {
+                    val best = others.minByOrNull { TraeUpstream.waiterCount(it.region, it.uid) }
+                    val curWait = TraeUpstream.waiterCount(current.region, current.uid)
+                    if (best != null && TraeUpstream.waiterCount(best.region, best.uid) < curWait) {
+                        listOf(best)
+                    } else emptyList()
+                }
             }
-            if (token.isNullOrBlank()) return@choose null
-            TraeAuthStore.loadByUid(app, picked.uid)?.copy(accessToken = token)
+            for (picked in candidates) {
+                val token = try {
+                    TraeAuthApi.validTokenForUid(app, picked.uid, SIXTY_MINUTES_SEC)
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "可用账号 ${picked.uid} 取 token 失败: ${e.javaClass.simpleName}: ${e.message}")
+                    null
+                }
+                if (token.isNullOrBlank()) continue
+                val cred = TraeAuthStore.loadByUid(app, picked.uid) ?: continue
+                if (cred.accessToken.isNotBlank()) return@choose cred.copy(accessToken = token)
+            }
+            null
         }
         server = s
         val ok = try {
@@ -247,6 +290,18 @@ object Gateway {
         val a = apiKey(ctx)
         check(a.isNotBlank() && a.startsWith("sk-")) { "自检失败：本地 API Key 格式不对" }
         check(a == apiKey(ctx)) { "自检失败：本地 API Key 不稳定（每次取值都变会让所有客户端 401）" }
+        // 自动选号只允许受支持区域（当前仅国服）；国际服账号不得进入候选或抬高并发上限。
+        val cnMeta = TraeAuthStore.AccountMeta("1234567890123456", "cn", TraeRegion.CN.id, 0L)
+        val sgMeta = TraeAuthStore.AccountMeta("6543210987654321", "intl", TraeRegion.SG.id, 0L)
+        check(isChooserCandidate(cnMeta) && !isChooserCandidate(sgMeta)) {
+            "自检失败：自动选号只应接受受支持区域（CN）账号"
+        }
+        check(listOf(sgMeta, cnMeta).filter(::isChooserCandidate) == listOf(cnMeta)) {
+            "自检失败：国际服账号不得进入自动选号候选"
+        }
+        check(!ROUTE_SWITCH_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER) {
+            "自检失败：转发选号两个开关默认关闭且键名独立"
+        }
         QueuePopup.selfCheck()
         KeepAliveReceiver.selfCheck()
         // 注意：这里**不要**顺手调 ModelsRepo.init() —— 它会装入磁盘缓存，
