@@ -491,9 +491,9 @@ class LocalFakeServer(initialApiKey: String) {
          * 真机实测（vivo + 手机端客户端）：客户端建连后不读数据时 `out.write` 永久阻塞，
          * 一个连接占死一个 conn 线程；客户端每次重试新建连接，32 个线程全部耗尽后
          * accept 停摆 —— 整个网关对所有客户端"死亡"，重启 App 才恢复。
-         * 300s = 上游最长思考（readTimeout 180s）+ 流式余量。
+         * 900s = 上游最长思考（readTimeout 180s）+ agent-v3 排队余量（实测 kimi 队列名次可 >200、等待可超过 300s）。
          */
-        private const val CONN_WATCHDOG_MS = 300_000
+        private const val CONN_WATCHDOG_MS = 900_000
 
         /** 拿不到空位时最多等多久再丢弃：给瞬时并发一点缓冲，又不会把 accept 线程堵死。 */
         private const val CONN_QUEUE_WAIT_MS = 5_000L
@@ -991,6 +991,7 @@ class LocalFakeServer(initialApiKey: String) {
         val originalUid = cred.uid   // 换号失败时要还原的对象
         // 并发上限按**发起请求时**可用账号数算一次：单账号 1 路，多账号每号 2 路。
         val concurrencyLimit = TraeUpstream.effectiveConcurrencyLimit(usableAccounts)
+        try {
         while (true) {
             // 多账号优先用空闲账号：当前号没有空闲槽位时，换一个有空槽/排队更少的号来跑本次请求。
             // 只在本次请求内临时使用，不切 active，避免把用户选中的账号来回翻。
@@ -1079,6 +1080,10 @@ class LocalFakeServer(initialApiKey: String) {
             android.util.Log.i(TAG, "换号重试 $failureFields nextUid=${next.uid}")
             cur = next
             attempt++
+        }
+        } finally {
+            watchdogDone.set(true)
+            wdThread.interrupt()
         }
     }
 

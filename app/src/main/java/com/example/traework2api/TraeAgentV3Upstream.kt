@@ -33,6 +33,8 @@ internal object TraeAgentV3Upstream {
     internal const val PREFERENCE_MS = 3_600_000L
     private const val BASE_KEY_HEX = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"
     private const val OLD_IMAGE = "[历史图片（早前轮次已发过，本轮未重新附上）]"
+    /** 首事件后的空闲截止：排队/心跳事件会重置它，正文/思考/工具/用量/完成事件才解除它。 */
+    internal const val AGENT_CONTENT_TIMEOUT_MS = 20_000L
     private val random = SecureRandom()
     private val preference = ConcurrentHashMap<String, Long>()
 
@@ -413,6 +415,8 @@ internal object TraeAgentV3Upstream {
         cancel: CancelSignal?,
         onResult: (JSONObject?, String?) -> Unit,
         attempt: Attempt? = null,
+        onQueue: (Int) -> Unit = {},
+        onQueueEnd: () -> Unit = {},
     ) {
         var settled = false
         val settle: (JSONObject?, String?) -> Unit = { usage, error ->
@@ -420,13 +424,16 @@ internal object TraeAgentV3Upstream {
         }
         if (cancel?.isCancelled == true) { settle(null, "cancelled"); return }
         var watchdog: FirstEventWatchdog? = null
+        var contentWatchdog: IdleWatchdog? = null
         try {
             val task = buildTask(prepared, token, uid, sessionId = attempt?.sessionId)
             if (task == null) { settle(null, "agent:ineligible"); return }
             val call = client.newCall(outbound(task, token, uid).request)
             cancel?.register(call)
-            val wd = FirstEventWatchdog(TraeUpstream.FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
+            val wd = FirstEventWatchdog(TraeUpstream.AGENT_FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
             watchdog = wd
+            val cwd = IdleWatchdog(AGENT_CONTENT_TIMEOUT_MS) { runCatching { call.cancel() } }
+            contentWatchdog = cwd
             try {
                 call.execute().use { response ->
                     if (!response.isSuccessful) { settle(null, "agent:http:${response.code}"); return }
@@ -439,18 +446,27 @@ internal object TraeAgentV3Upstream {
                     }, onFirstEvent = {
                         wd.firstEvent()
                         attempt?.onFirstEvent()
-                    })
+                    }, onProgress = {
+                        cwd.disarm()
+                    }, onActivity = {
+                        cwd.kick()
+                    }, onQueue = onQueue, onQueueEnd = onQueueEnd)
                 }
             } finally {
                 wd.disarm()
+                cwd.disarm()
                 cancel?.unregister(call)
             }
         } catch (e: Exception) {
-            settle(null, mapSilentError(
-                "agent:exception:${e.javaClass.simpleName}",
-                watchdog?.timedOut == true, attempt?.firstEvent == true,
-                cancel?.isCancelled == true, "agent:silent",
-            ))
+            if (contentWatchdog?.timedOut == true) {
+                settle(null, "agent:stalled")
+            } else {
+                settle(null, mapSilentError(
+                    "agent:exception:${e.javaClass.simpleName}",
+                    watchdog?.timedOut == true, attempt?.firstEvent == true,
+                    cancel?.isCancelled == true, "agent:silent",
+                ))
+            }
         }
     }
 
@@ -547,6 +563,10 @@ internal object TraeAgentV3Upstream {
         cancel: CancelSignal? = null,
         onResult: (JSONObject?, String?) -> Unit,
         onFirstEvent: (() -> Unit)? = null,
+        onProgress: (() -> Unit)? = null,
+        onActivity: (() -> Unit)? = null,
+        onQueue: ((Int) -> Unit)? = null,
+        onQueueEnd: (() -> Unit)? = null,
     ) {
         val id = "chatcmpl-${System.currentTimeMillis()}"
         val calls = LinkedHashMap<String, PendingCall>()
@@ -564,7 +584,18 @@ internal object TraeAgentV3Upstream {
             if (cancel?.isCancelled == true) return
             out(writeChunk(id, model, delta, fin, u)); wrote = true
         }
-        fun fail(code: String) { settle(null, "agent:$code") }
+        var queueEnded = false
+        fun endQueue() {
+            if (!queueEnded) {
+                queueEnded = true
+                onQueueEnd?.invoke()
+            }
+        }
+        fun markProgress() {
+            onProgress?.invoke()
+            endQueue()
+        }
+        fun fail(code: String) { endQueue(); settle(null, "agent:$code") }
 
         fun dispatch(event: String, raw: String) {
             if (raw.isBlank()) return
@@ -575,12 +606,19 @@ internal object TraeAgentV3Upstream {
                 fail(errorCode(data)); return
             }
             when (event) {
+                "queue_begin", "progress_notice" -> onActivity?.invoke()
+                "request_wait_in_queue" -> {
+                    onActivity?.invoke()
+                    val pos = data.optLong("position", 0L)
+                    if (pos > 0L) onQueue?.invoke((pos - 1).coerceAtLeast(0L).toInt())
+                }
                 "thought", "output", "message" -> {
                     val reasoning = data.opt("reasoning_content") as? String
-                    if (!reasoning.isNullOrEmpty()) emit(JSONObject().put("reasoning_content", reasoning))
                     val response = data.opt("response")
                     val value = if (event == "thought") data.opt("thought")
                     else if (response != null && response != JSONObject.NULL) response else data.opt("content")
+                    if (!reasoning.isNullOrEmpty() || (value is String && value.isNotEmpty())) markProgress()
+                    if (!reasoning.isNullOrEmpty()) emit(JSONObject().put("reasoning_content", reasoning))
                     if (value is String && value.isNotEmpty()) { text = true; emit(JSONObject().put("content", value)) }
                 }
                 "tool_call" -> {
@@ -588,6 +626,7 @@ internal object TraeAgentV3Upstream {
                         .firstNotNullOfOrNull { stringValue(data, it).ifEmpty { null } }.orEmpty()
                     val name = stringValue(data, "tool_name").ifEmpty { stringValue(data, "name") }
                     if (callId.isEmpty() && name.isEmpty()) return
+                    markProgress()
                     val key = callId.ifEmpty { "name:$name" }
                     val pending = calls.getOrPut(key) { PendingCall(key, callId.ifEmpty { "call_${UUID.randomUUID()}" }, name, ArrayList()) }
                     if (name.isNotEmpty()) pending.name = name
@@ -599,6 +638,7 @@ internal object TraeAgentV3Upstream {
                     if (args != null && args != JSONObject.NULL && args != "") pending.pieces.add(args)
                 }
                 "token_usage" -> {
+                    markProgress()
                     val incoming = data.optJSONObject("usage") ?: data
                     val merged = usage ?: JSONObject()
                     for (key in incoming.keys()) merged.put(key, incoming.opt(key))
@@ -608,6 +648,7 @@ internal object TraeAgentV3Upstream {
                     }
                 }
                 "turn_completion", "done", "chat_done" -> {
+                    markProgress()
                     done = true
                     if (data.has("task_completion")) completed = data.optBoolean("task_completion")
                     finish = when (data.optString("finish_reason", data.optString("stop_reason", "")).trim().lowercase(Locale.US)) {
@@ -941,5 +982,8 @@ internal object TraeAgentV3Upstream {
             .toString().toByteArray(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         check(isSaasToken("x.$payload.x") && !eligible(prepared, "x.$payload.x", "u", TraeRegion.CN) &&
             !eligible(prepared, "jwt", "u", TraeRegion.SG)) { "自检失败：SaaS/SG 不得进入 agent-v3" }
+        val kimi = JSONObject(prepared.toString()).put("config_name", "kimi-k3.2-flash").put("model", "kimi-k3.2-flash")
+        check(eligible(kimi, "personal", "u", TraeRegion.CN) && eligible(prepared, "personal", "u", TraeRegion.CN) &&
+            AGENT_CONTENT_TIMEOUT_MS in 10_000L..30_000L) { "自检失败：kimi 应允许 agent-v3 且内容超时边界不符" }
     }
 }
