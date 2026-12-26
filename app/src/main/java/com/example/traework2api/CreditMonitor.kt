@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - `Gateway.locked {}` 内**绝不发网络请求**。`fetchUsage` 最坏 200 秒
  *    （client readTimeout 180s + ug() 吞异常），`exchangeToken` 最坏 50 秒；
  *    持锁做这个 = 所有 `/v1/chat/completions` 零字节挂死。
- *  - 唯一允许进锁的网络是**token 真的过期时的续期**：refresh 是轮换的，
- *    并发续期会互相作废，必须串行。它约 14 天触发一次/账号。
+ *  - 唯一允许进锁的网络是**token 到了续期窗口时的续期**：refresh 是轮换的，
+ *    并发续期会互相作废，必须串行（窗口写死到期前 7 天，约 7 天触发一次/账号）。
  *
  * ## 不做的事
  *  - 不判断上游"额度耗尽"的业务码（真实码未实测，不猜）。
@@ -61,8 +61,12 @@ object CreditMonitor {
     /** 轮询间隔。改这里就等于改监控灵敏度，别在别处散落写 30000。 */
     const val TICK_MS = 30_000L
 
-    /** 续期判据的前置窗口：距到期不到 1 小时就换，避免请求途中过期。 */
-    private const val SKEW_SEC = 3600L
+    /**
+     * 扫描候选时的「token 此刻还能用吗」判据收在 [TraeAuthApi.tokenUsable]：
+     * 只跳过**真的已过期/为空**的 token。别用续期窗口（7 天）当扫描判据 ——
+     * 否则 7 天内到期但完全有效的账号会被当成"过期"跳过，自动换号/临期优先直接失效。
+     * 续期窗口只属于 [TokenRenewal] / [TraeAuthApi.RENEW_AHEAD_SEC]。
+     */
 
     /** 余额快照保鲜期：超过它就当"未知"，不参与换号决策（防一次超时导致误切）。 */
     private const val FRESH_MS = 2 * TICK_MS
@@ -501,6 +505,11 @@ object CreditMonitor {
         }
 
         publish(Snapshot(activeUid, usage?.balance, now, switched))
+
+        // ⑤ 全账号续期巡检（到期前 7 天自动续）：节流 30 分钟、签到/已有任务时自动跳过；
+        // 未到期账号纯本地判断不发请求。放最后：先保证当前账号余额刷新与换号不被拖慢。
+        runCatching { TokenRenewal.autoSweep(ctx) }
+            .onFailure { Log.w(TAG, "自动续期巡检异常: ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     /**
@@ -594,7 +603,8 @@ object CreditMonitor {
         threshold: Long,
     ): Switch? {
         val candidates = metas.filter {
-            it.uid != fromUid && it.region.isSupported && !isDemoted(it.uid)
+            it.uid != fromUid && it.region.isSupported && !isDemoted(it.uid) &&
+                !TokenRenewal.isBlocked(ctx, it)
         }
         if (candidates.isEmpty()) {
             lastScanAt = System.currentTimeMillis()
@@ -611,7 +621,7 @@ object CreditMonitor {
             // 续期必须在 tokenLock 里做网络请求（refresh 是轮换的，不能并发），扫 N 个过期账号
             // 就是 N 次持锁 —— 那段时间所有 /v1/chat/completions 都卡在 credProvider 上。
             // 切过去之后 credProvider 会自己续期，这里没必要抢着做。
-            if (c.accessToken.isBlank() || TraeAuthApi.expiredWithin(c.expiresAt, SKEW_SEC)) {
+            if (!TraeAuthApi.tokenUsable(c.accessToken, c.expiresAt)) {
                 skippedExpired++
                 continue
             }
@@ -750,9 +760,10 @@ object CreditMonitor {
         var skippedToken = 0
         for (m in metas) {
             if (m.uid == fromUid || !m.region.isSupported || isDemoted(m.uid)) continue
+            if (TokenRenewal.isBlocked(ctx, m)) continue
             val c = TraeAuthStore.loadByUid(ctx, m.uid) ?: continue
             // 同低余额扫描：只查 token 还有效的，不在扫描里续期（续期要抢 tokenLock）。
-            if (c.accessToken.isBlank() || TraeAuthApi.expiredWithin(c.expiresAt, SKEW_SEC)) {
+            if (!TraeAuthApi.tokenUsable(c.accessToken, c.expiresAt)) {
                 skippedToken++
                 continue
             }
@@ -775,8 +786,9 @@ object CreditMonitor {
         val targets = ArrayList<ExpiryTarget>()
         for (m in metas) {
             if (m.uid == fromUid || !m.region.isSupported || isDemoted(m.uid)) continue
+            if (TokenRenewal.isBlocked(ctx, m)) continue
             val c = TraeAuthStore.loadByUid(ctx, m.uid) ?: continue
-            if (c.accessToken.isBlank() || TraeAuthApi.expiredWithin(c.expiresAt, SKEW_SEC)) continue
+            if (!TraeAuthApi.tokenUsable(c.accessToken, c.expiresAt)) continue
             val r = readings[m.uid] ?: continue
             if (now - r.atMs > EXPIRY_FRESH_MS) continue
             targets += ExpiryTarget(m.uid, r.value, r.expiresAt, r.soonest)
@@ -791,7 +803,7 @@ object CreditMonitor {
      * 锁内续期、不碰 active、不翻全局区域。这里只做"失败时退回旧 token 继续用"的兜底。
      */
     private fun tokenFor(ctx: Context, uid: String): String? = try {
-        TraeAuthApi.validTokenForUid(ctx, uid, SKEW_SEC)
+        TraeAuthApi.validTokenForUid(ctx, uid, TraeAuthApi.RENEW_AHEAD_SEC)
     } catch (e: Exception) {
         Log.w(TAG, "取 token 异常 $uid: ${e.javaClass.simpleName}: ${e.message}")
         TraeAuthStore.loadByUid(ctx, uid)?.accessToken?.takeIf { it.isNotBlank() }

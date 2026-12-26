@@ -40,6 +40,15 @@ object TraeAuthApi {
     const val CALLBACK_PORT = 18080
     const val CALLBACK_PATH = "/authorize"
 
+    /**
+     * 续期窗口：**写死到期前 7 天**（用户决定）。
+     *
+     * 只用于"要不要续期"的判断（[TokenRenewal.decide]）。**别拿它当"token 是否还能用来查余额"的判据**：
+     * 距到期 7 天内的账号 token 完全有效，扫描候选时把它们当过期跳过会让自动换号/临期优先失效
+     * （扫描可用性用 [tokenUsable]）。
+     */
+    const val RENEW_AHEAD_SEC = 7L * 86400L
+
     private const val EP_EXCHANGE = "/cloudide/api/v3/trae/oauth/ExchangeToken"
     private const val EP_USER_INFO = "/cloudide/api/v3/trae/GetUserInfo"
     private const val JSON = "application/json"
@@ -170,6 +179,36 @@ object TraeAuthApi {
         val expiresAt: Long?,       // unix 秒；null=未返回有效期
     )
 
+    /** ExchangeToken 失败分类：鉴权死（refresh 失效，重试无意义） vs 瞬时（网络/5xx/429，退避重试）。 */
+    internal enum class ExchangeErrorKind { AUTH_DEAD, TRANSIENT }
+
+    internal class ExchangeException(val kind: ExchangeErrorKind, message: String) : java.io.IOException(message)
+
+    /**
+     * 把 ExchangeToken 的失败分成两类。
+     *
+     * 判错方向不对称：把瞬时故障标成 AUTH_DEAD 会让还能用的账号顶着"需重新登录"且停止自动重试；
+     * 把 refresh 失效当瞬时只会按退避（最长 24h 一次）白试，所以只对明确的鉴权失败标死：
+     *  - HTTP 400 / 401 / 403（refresh 无效或过期）
+     *  - HTTP 2xx 但业务体明确是鉴权错误（关键词判定）
+     * 其余（429 / 5xx / 404 / 2xx 无 Result 且无鉴权提示）一律瞬时。
+     */
+    internal fun classifyExchangeFailure(httpCode: Int, body: String): ExchangeErrorKind {
+        if (httpCode == 400 || httpCode == 401 || httpCode == 403) return ExchangeErrorKind.AUTH_DEAD
+        if (httpCode in 200..299 && looksLikeAuthDead(body)) return ExchangeErrorKind.AUTH_DEAD
+        return ExchangeErrorKind.TRANSIENT
+    }
+
+    private fun looksLikeAuthDead(body: String): Boolean {
+        val s = body.lowercase()
+        val hints = listOf("invalid", "expired", "revoked", "失效", "过期", "无效")
+        val mentionsRefresh = s.contains("refresh")
+        val mentionsToken = s.contains("token")
+        return s.contains("unauthorized") ||
+            (mentionsRefresh && hints.any { s.contains(it) }) ||
+            (mentionsToken && (s.contains("invalid") || s.contains("expired") || s.contains("revoked")))
+    }
+
     /**
      * refresh token 换 access token（refreshToken 轮换）。网络/结构错误抛异常。
      *
@@ -194,12 +233,28 @@ object TraeAuthApi {
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful || resp.body == null) {
-                throw java.io.IOException("ExchangeToken http ${resp.code}: ${(resp.body?.string() ?: "").take(200)}")
+                val raw = resp.body?.string().orEmpty()
+                throw ExchangeException(
+                    classifyExchangeFailure(resp.code, raw),
+                    "ExchangeToken http ${resp.code}: ${raw.take(200)}",
+                )
             }
-            val obj = JSONObject(resp.body!!.string())
-            val result = obj.optJSONObject("Result") ?: throw java.io.IOException("ExchangeToken 缺 Result")
+            val raw = resp.body!!.string()
+            val obj = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                throw ExchangeException(ExchangeErrorKind.TRANSIENT, "ExchangeToken 响应非 JSON: ${raw.take(120)}")
+            }
+            val result = obj.optJSONObject("Result")
+                ?: throw ExchangeException(
+                    classifyExchangeFailure(200, raw), "ExchangeToken 缺 Result: ${raw.take(160)}"
+                )
             val token = result.optString("Token", "")
-            if (token.isBlank()) throw java.io.IOException("ExchangeToken 未返回 Token")
+            if (token.isBlank()) {
+                throw ExchangeException(
+                    classifyExchangeFailure(200, raw), "ExchangeToken 未返回 Token: ${raw.take(160)}"
+                )
+            }
             val newRefresh = result.optString("RefreshToken", "").takeIf { it.isNotBlank() }
             val expireAtRaw = result.optString("TokenExpireAt", "")
             // 到期时间：优先 TokenExpireAt（上游可能是毫秒）；缺失时用 TokenExpireDuration 兜底
@@ -265,84 +320,39 @@ object TraeAuthApi {
      * 单独暴露出来是给 `Gateway.credProvider` 用的：它需要在一次请求内
      * 让 `uid` / `regionId` / `accessToken` **全部来自同一份快照**，
      * 不能"续期时读一次、取凭证时再读一次"。
+     *
+     * ⚠️ 调用方必须已持有 `Gateway.locked`（refresh 是轮换的，续期只能串行）。
+     * 续期决策/状态机/退避/写回统一在 [TokenRenewal.ensureForSessionLocked]：
+     * `skewSec` 传 [RENEW_AHEAD_SEC]（到期前 7 天）。
      */
     fun ensureValidToken(
         context: Context,
         session: TraeAuthStore.SessionResult.Success,
         skewSec: Long,
-    ): String? {
-        val cred = session.cred
-        if (cred.accessToken.isNotBlank() && !expiredWithin(cred.expiresAt, skewSec)) {
-            Log.i(TAG, "token 有效，无需续期 (uid=${cred.uid}, region=${cred.regionId}, exp=${cred.expiresAt})")
-            return cred.accessToken
-        }
-        // 临近/已过期 → 用 refresh 换新的
-        Log.i(TAG, "token 临近/已过期，触发续期 (uid=${cred.uid}, region=${cred.regionId}, exp=${cred.expiresAt})")
-        if (cred.refreshToken.isBlank()) {
-            Log.w(TAG, "无 refreshToken，无法续期")
-            return fallbackTokenIfValid(cred.accessToken, cred.expiresAt)
-        }
-        // 显式传该账号自己的区域：换 token 的 host 由账号决定，与全局状态无关
-        val ex = exchangeToken(cred.refreshToken, cred.region)
-        val renewed = TraeAuthStore.Cred(
-            accessToken = ex.accessToken,
-            refreshToken = ex.refreshToken ?: cred.refreshToken,
-            expiresAt = ex.expiresAt ?: cred.expiresAt,
-            uid = cred.uid,
-            nickname = cred.nickname,
-            regionId = cred.regionId,
-        )
-        when (val r = TraeAuthStore.saveRenewal(context, renewed, session.accessCipher, session.refreshCipher)) {
-            TraeAuthStore.StoreResult.Success ->
-                Log.i(TAG, "续期成功 (新exp=${ex.expiresAt ?: cred.expiresAt}, refresh轮换=${ex.refreshToken != null})")
-            TraeAuthStore.StoreResult.CasConflict ->
-                Log.w(TAG, "续期结果作废：凭据已被替换（重新登录/其它续期先完成）uid=${cred.uid}")
-            else -> Log.w(TAG, "续期写回未成功：$r uid=${cred.uid}")
-        }
-        return ex.accessToken
+    ): String? = TokenRenewal.ensureForSessionLocked(context, session, skewSec)
+
+    /**
+     * 取**指定账号**的可用 access token；到期前 7 天内/已过期则在 `Gateway.locked` 内续期。
+     * 取不到返回 null（无该账号 / 无 refreshToken / 续期失败 / 已标"需重新登录"）。
+     *
+     * 三条约束都在 [TokenRenewal] 里兑现：
+     * 1. **必须在锁内续期**：refresh token 是轮换的，并发会互相作废。
+     * 2. **绝不碰 active**：不走 saveLogin，不把后台续期的账号设成当前账号。
+     * 3. **绝不翻全局区域**：按账号自己的 `cred.region` 显式传参。
+     *
+     * 续期失败不会每请求/每 30 秒重打上游：状态机在锁内先判 dead / 退避 / 刚续期冷却。
+     */
+    fun validTokenForUid(context: Context, uid: String, skewSec: Long): String? = Gateway.locked {
+        TokenRenewal.ensureForUidLocked(context, uid, skewSec)
     }
 
     /**
-     * 取**指定账号**的可用 access token；临近/已过期则在 `Gateway.locked` 内续期。
-     * 取不到返回 null（无该账号 / 无 refreshToken / 续期失败）。
-     *
-     * 这是**后台路径**（积分监测、批量签到）唯一的续期入口，三条约束都在这里兑现：
-     *
-     * 1. **必须在锁内续期**：refresh token 是轮换的，与 `Gateway.credProvider`、
-     *    MainActivity 的主动续期并发跑会让先换到的那个立即作废。
-     * 2. **绝不碰 active**：不走 [TraeAuthStore.save]（它会把保存的账号设为当前账号），
-     *    后台给非当前账号续期时会把用户正在用的号偷偷切走。
-     * 3. **绝不翻全局区域**：按账号自己的 `cred.region` 显式传参，
-     *    不读也不写 `TraeRegion.current`（用户可能正在复制另一个区域的登录链接）。
-     *
-     * 网络在锁内是**必要之恶**（就是第 1 条），但只在这一条路径上、且约 14 天一次/账号。
-     * 调用方**不要**把网络请求（查余额/签到）也包进同一把锁 —— 那会让所有转发请求
-     * 在锁上排队，是 v0.4.14 批量签到的实际故障形态。
+     * 扫描候选时"token 此刻还能用吗"：只跳过**真的已过期/为空**的。
+     * 不要用 [RENEW_AHEAD_SEC] 判：7 天内到期但有效的账号必须照常参与余额/临期扫描
+     * （它们切过去后由 credProvider 负责续期）。
      */
-    fun validTokenForUid(context: Context, uid: String, skewSec: Long): String? = Gateway.locked {
-        val c = TraeAuthStore.loadByUid(context, uid) ?: return@locked null
-        if (c.accessToken.isNotBlank() && !expiredWithin(c.expiresAt, skewSec)) {
-            return@locked c.accessToken
-        }
-        // 进锁后再判一次：这几十毫秒里别人可能已经换过了（否则会白烧一个 refresh）
-        if (c.refreshToken.isBlank()) return@locked fallbackTokenIfValid(c.accessToken, c.expiresAt)
-        val ex = try {
-            exchangeToken(c.refreshToken, c.region)   // 显式传区域，不读全局
-        } catch (e: Exception) {
-            Log.w(TAG, "账号 $uid 续期失败: ${e.javaClass.simpleName}: ${e.message}")
-            return@locked fallbackTokenIfValid(c.accessToken, c.expiresAt)
-        }
-        val nc = c.copy(
-            accessToken = ex.accessToken,
-            refreshToken = ex.refreshToken ?: c.refreshToken,
-            expiresAt = ex.expiresAt ?: c.expiresAt,
-        )
-        TraeAuthStore.updateTokens(context, nc)   // 不切 active
-        // expiresAt 存在索引里，必须一起回写：不然下一轮还会再"续期"一次，白耗一个 refresh
-        TraeAuthStore.updateMeta(context, nc.toMeta())
-        Log.i(TAG, "账号 $uid 已续期 (新exp=${nc.expiresAt}, refresh轮换=${ex.refreshToken != null})")
-        nc.accessToken
-    }
+    internal fun tokenUsable(accessToken: String, expiresAt: Long?): Boolean =
+        accessToken.isNotBlank() && !expiredWithin(expiresAt, 0L)
 
     /** internal 而非 private：CreditMonitor 要按同一判据决定"这个号该不该先续期"。 */
     internal fun expiredWithin(expiresAt: Long?, skewSec: Long): Boolean {
@@ -385,6 +395,25 @@ object TraeAuthApi {
         check(fallbackTokenIfValid("tok", now - 1) == null) { "自检失败：已过期旧 token 不得返回" }
         check(fallbackTokenIfValid("tok", 0L) == null) { "自检失败：exp 未知的旧 token 不得返回" }
         check(fallbackTokenIfValid("", now + 60) == null) { "自检失败：空 access token 不得返回" }
+
+        // 续期窗口写死 7 天；扫描可用性判据（tokenUsable）只看真实过期，别被窗口带偏
+        check(RENEW_AHEAD_SEC == 7L * 86400L) { "自检失败：续期窗口应为 7 天" }
+        check(tokenUsable("tok", now + 3 * 86400L)) { "自检失败：3 天后到期仍属可用 token，扫描不得跳过" }
+        check(!tokenUsable("tok", now - 1)) { "自检失败：已过期 token 扫描应跳过" }
+        check(!tokenUsable("", now + 3600)) { "自检失败：空 token 扫描应跳过" }
+
+        // ExchangeToken 失败分类：鉴权死 vs 瞬时（判错会把还能用的号误标需重新登录，或对死号无限重试）
+        check(classifyExchangeFailure(401, "") == ExchangeErrorKind.AUTH_DEAD) { "自检失败：401 应判鉴权失效" }
+        check(classifyExchangeFailure(403, "") == ExchangeErrorKind.AUTH_DEAD) { "自检失败：403 应判鉴权失效" }
+        check(classifyExchangeFailure(400, "") == ExchangeErrorKind.AUTH_DEAD) { "自检失败：400 应判鉴权失效" }
+        check(classifyExchangeFailure(429, "") == ExchangeErrorKind.TRANSIENT) { "自检失败：429 应判瞬时失败" }
+        check(classifyExchangeFailure(502, "") == ExchangeErrorKind.TRANSIENT) { "自检失败：5xx 应判瞬时失败" }
+        check(classifyExchangeFailure(200, """{"Error":"refresh token expired"}""") == ExchangeErrorKind.AUTH_DEAD) {
+            "自检失败：2xx 业务体明确 refresh 过期应判鉴权失效"
+        }
+        check(classifyExchangeFailure(200, """{"ResponseMetadata":{"Error":{"Message":"busy"}}}""") == ExchangeErrorKind.TRANSIENT) {
+            "自检失败：2xx 业务体无鉴权提示时应判瞬时失败"
+        }
 
         // 登录链接是**现在唯一的登录方式**（内置 WebView 窗已移除），
         // 它坏了 = 用户彻底进不去，所以钉住关键字段。

@@ -66,7 +66,6 @@ class MainActivity : Activity() {
          * 超过 1 MB 基本就是用户选错了文件；不先判大小就直接 readBytes 是一次 OOM 尝试。
          */
         private const val MAX_IMPORT_BYTES = 1_048_576L
-        private const val SIXTY_MINUTES_SEC = 3600L
         /** 当前账号卡签到按钮遇 9074 时与批量签到一致：等 2 秒重试一次。 */
         private const val CHECKIN_9074_RETRY_MS = 2_000L
         /** 模型页刷新按钮文案：空状态卡与工具条共用同一份，改一处两边同步。 */
@@ -208,6 +207,9 @@ class MainActivity : Activity() {
     /** 工具栏那枚「刷新积分」文字动作（刷完/进行中改文案用，参照 [refreshLabelRef] 的写法）。 */
     private var quotaBulkLabel: TextAction? = null
 
+    /** 「Token 续期」卡的说明/进度行（续期中原地改「正在检查 2/5…」，不重建页面）。 */
+    private var renewProgressRef: TextView? = null
+
     /** 版本号取自 PackageManager，避免依赖 AGP 的 BuildConfig 开关。 */
     private val versionName: String by lazy {
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "-"
@@ -256,6 +258,8 @@ class MainActivity : Activity() {
         TraeAuthStore.selfCheck()
         // 续期判定边界自检：服务现在每个请求都靠它决定要不要续期，判错就是持续 401。
         TraeAuthApi.selfCheck()
+        // Token 续期状态机自检：7 天窗口 / 退避 / 死标 / 状态文案，判错会反复轮换 refresh 或误报需重新登录。
+        TokenRenewal.selfCheck()
         // 批量签到纯计算自检：时刻/日期去重/结果往返判错会让用户白丢积分或多打上游。
         BatchCheckin.selfCheck()
         // 积分监测的换号判据：余额未知（null）被判成 0 会因一次网络抖动把好好的账号切走。
@@ -407,6 +411,23 @@ class MainActivity : Activity() {
         maybeAutoRefreshModels()
         // 定时签到开着时：闹钟自愈重挂 + 补签（今天没跑过或上轮有失败才真的打上游）。
         maybeCatchUpCheckin()
+        // 进 App 静默巡检一次 Token 续期（到期前 7 天内/已过期/到期未知的账号才会真发请求）。
+        maybeSweepTokenRenewal()
+    }
+
+    /**
+     * 进 App 的 Token 续期巡检兜底：网关没在跑（未开服务/刚重启）时 CreditMonitor 不会 tick，
+     * 靠这里补一次；节流 30 分钟、签到中跳过，逻辑都在 [TokenRenewal.autoSweep]。
+     */
+    private fun maybeSweepTokenRenewal() {
+        thread(name = "token-renew-sweep") {
+            val s = runCatching { TokenRenewal.autoSweep(this@MainActivity) }.getOrNull() ?: return@thread
+            if (!s.changed) return@thread
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (currentPage == Page.ACCOUNT || currentPage == Page.OVERVIEW || subPage != null) redraw()
+            }
+        }
     }
 
     /**
@@ -460,6 +481,7 @@ class MainActivity : Activity() {
         monitorApply = null
         modelsRefreshApply = null
         modelsListPulse = null
+        renewProgressRef = null
         pageTitle.text = page.title
         // 账号页副标题是动态的（N 个已保存 · 当前 X）
         pageSubtitle.text = if (page == Page.ACCOUNT) accountSubtitle() else page.subtitle
@@ -970,9 +992,8 @@ class MainActivity : Activity() {
             // ---- 当前账号卡（瘦身：删掉「国服总积分」块，避免和「当前账号积分」两个大数字打架）----
             addView(glassCard(topMargin = 2) {
                 val activeMeta = metas.firstOrNull { it.uid == activeUid }
-                val expSoon = cred?.expiresAt?.takeIf { it > 0 }?.let {
-                    it - System.currentTimeMillis() / 1000 < 86400 * 3
-                } == true
+                // 当前账号的 Token 状态统一由 TokenRenewal.uiStatus 派生（与列表行/详情页同一口径）
+                val activeUi = activeMeta?.let { TokenRenewal.uiStatus(this@MainActivity, it) }
                 addView(row {
                     addView(avatar(activeMeta?.nickname ?: cred?.nickname), lp(dp(44), dp(44)))
                     addView(LinearLayout(this@MainActivity).apply {
@@ -981,8 +1002,12 @@ class MainActivity : Activity() {
                             Tokens.TEXT_MD, true))
                         val sub = buildString {
                             append(regionLabel(cred?.region ?: activeMeta?.region ?: TraeRegion.CN))
-                            cred?.expiresAt?.takeIf { it > 0 }?.let {
-                                append(" · Token ${tokenShortLabel(it)}")
+                            if (activeUi?.short != null) {
+                                append(" · ${activeUi.short}")
+                            } else {
+                                cred?.expiresAt?.takeIf { it > 0 }?.let {
+                                    append(" · Token ${tokenShortLabel(it)}")
+                                }
                             }
                             // UID 单独一行。这一列宽度只够两行，靠自动折行会把「 · 」掰到
                             // 上一行末尾，留一个孤零零的分隔符 —— 显式换行更干净。
@@ -990,11 +1015,11 @@ class MainActivity : Activity() {
                         }
                         addView(captionText(sub).let { it.setPadding(0, dp(2), 0, 0); it })
                     }, weighted(start = 10))
-                    // 状态 chip 按真实状态变色：Token 即将过期 → 黄，正常在线 → 绿
-                    if (expSoon) {
-                        addView(chip("Token 将到期", "warning_container", "warning"), lp(-2, -2, start = 8))
-                    } else {
-                        addView(chipWithDot("在线"), lp(-2, -2, start = 8))
+                    // 状态 chip 走统一状态机：正常在线(绿) / 即将到期·续期失败(黄) / 需重新登录(红)
+                    when (activeUi?.chipTone) {
+                        "bad" -> addView(chip(activeUi.chip, "error_container", "error"), lp(-2, -2, start = 8))
+                        "warn" -> addView(chip(activeUi.chip, "warning_container", "warning"), lp(-2, -2, start = 8))
+                        else -> addView(chipWithDot(activeUi?.chip ?: "在线"), lp(-2, -2, start = 8))
                     }
                     // 当前账号的管理入口：与列表行同一套菜单（详情/置顶/重命名/签到/删除），
                     // 但没有「切换」和「上下移」（已是当前账号，也不在可排序列表里）。
@@ -1043,6 +1068,10 @@ class MainActivity : Activity() {
             // ---- 签到卡上提：最高频收益动作紧跟「当前账号」（设计稿 account.html 签到区）----
             addView(sectionRow("签到", Tokens.CARD_GAP))
             addView(batchCheckinCard())
+
+            // ---- Token 续期：到期前 7 天自动续；手动一键按需只续窗口内/已过期/到期未知/失败待重试 ----
+            addView(sectionRow("Token 续期", Tokens.CARD_GAP))
+            addView(tokenRenewalCard())
 
             // ---- 全部账号：搜索 + 分类筛选（计数排除当前账号）+ 列表 ----
             addView(sectionRow("其他账号", Tokens.CARD_GAP))
@@ -1353,9 +1382,8 @@ class MainActivity : Activity() {
             if (m.region.isSupported) append(" · 积分未刷新") else append(" · 不支持查询")
         }
         if (m.pinned) append(" · 置顶")
-        if (m.expiresAt > 0 && m.expiresAt - System.currentTimeMillis() / 1000 < 86400 * 3) {
-            append(" · Token 将到期")
-        }
+        // Token 状态后缀统一走状态机：正常/远未到期返回 null 保持行简洁；临期/过期/需重登才追加
+        TokenRenewal.uiStatus(this@MainActivity, m).short?.let { append(" · $it") }
     }
 
     /**
@@ -1797,10 +1825,11 @@ class MainActivity : Activity() {
         })
         val (batchLabel, batchEnabled) =
             batchCheckinButtonState(supported, doneToday, stats.pending, BatchCheckin.busy.get())
+        // 续期 / 刷新积分也在整批打上游：互斥期间按钮置灰，避免两批请求互相拖慢（点也点不动）
         val batchBtn = glassButton(
             batchLabel,
             style = BtnStyle.PRIMARY,
-            enabled = batchEnabled,
+            enabled = batchEnabled && !TokenRenewal.busy.get() && !quotaBulkBusy.get(),
         ) { runBatchCheckin() }
         card.addView(batchBtn, top(Tokens.SPACE_3))
         // 国际服跳过说明（有国际服账号才出现，不占空间）
@@ -1843,6 +1872,165 @@ class MainActivity : Activity() {
         return card
     }
 
+    /**
+     * 「Token 续期」卡（排版对齐「今日签到」卡：图标行 + 主按钮 + 说明/进度 + 上次结果）。
+     *
+     * - 头部 chip 只表达最需要用户注意的一件事：需重登 > 待续期 > 全部有效。
+     * - 主按钮是**按需**语义：只续 7 天内到期 / 已过期 / 到期未知 / 失败到点的账号，
+     *   其余有效账号纯本地跳过、不发请求（文案写清楚，避免用户以为点了一定打上游）。
+     * - 上次结果只展开发生变化的账号（成功/失败/需重登），跳过的不逐行铺开，避免卡片变长。
+     */
+    private fun tokenRenewalCard(): View {
+        val metas = TraeAuthStore.list(this@MainActivity)
+        val statuses = metas.map { TokenRenewal.uiStatus(this@MainActivity, it) }
+        val deadCount = statuses.count { it.dead }
+        val attentionCount = statuses.count { it.attention && !it.dead }
+        val last = TokenRenewal.lastSummary(this@MainActivity)
+        val renewBusy = TokenRenewal.busy.get()
+        val otherBusy = BatchCheckin.busy.get() || quotaBulkBusy.get()
+        val card = glassCard {}
+        card.addView(row {
+            addView(iconBadge("key", "primary_container", "primary_on_soft"), lp(dp(30), dp(30)))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(text("Token 续期", Tokens.TEXT_MD, false))
+                val sub = when {
+                    metas.isEmpty() -> "还没有账号"
+                    deadCount > 0 -> "${metas.size} 个账号 · $deadCount 个需重新登录"
+                    attentionCount > 0 -> "${metas.size} 个账号 · $attentionCount 个待续期"
+                    else -> "${metas.size} 个账号 · 到期前 7 天自动续期"
+                }
+                addView(captionText(sub).let { it.setPadding(0, dp(2), 0, 0); it })
+            }, weighted(start = 10))
+            when {
+                deadCount > 0 -> addView(chipBad("$deadCount 个需重登"), lp(-2, -2, start = 8))
+                attentionCount > 0 -> addView(chipWarn("$attentionCount 个待续期"), lp(-2, -2, start = 8))
+                metas.isNotEmpty() -> addView(chipOk("全部有效"), lp(-2, -2, start = 8))
+            }
+        })
+        card.addView(glassButton(
+            if (renewBusy) "续期中…" else "一键续期全部账号",
+            style = BtnStyle.PRIMARY,
+            enabled = metas.isNotEmpty() && !renewBusy && !otherBusy,
+        ) { runRenewAll() }, top(Tokens.SPACE_3))
+        val progress = captionText(
+            if (renewBusy) "正在检查账号…"
+            else "只续期 7 天内到期、已过期或到期未知的账号，其余跳过。"
+        )
+        renewProgressRef = progress
+        card.addView(progress, top(6))
+        if (last != null && last.items.isNotEmpty()) {
+            val title = "上次${if (last.manual) "手动续期" else "自动检查"}（${renewTimeLabel(last.atMs)}）："
+            val summaryLine = if (last.allValid) "全部有效，无需续期" else {
+                val parts = ArrayList<String>(4)
+                if (last.renewed > 0) parts += "成功 ${last.renewed}"
+                if (last.failed > 0) parts += "失败 ${last.failed}"
+                if (last.dead > 0) parts += "需重新登录 ${last.dead}"
+                if (last.skipped > 0) parts += "跳过 ${last.skipped}"
+                parts.joinToString(" · ").ifEmpty { "无需续期" }
+            }
+            card.addView(captionText("$title$summaryLine"), top(Tokens.SPACE_3))
+            last.items.filter { it.kind != TokenRenewal.K_SKIPPED }.forEach { item ->
+                val tone = when (item.kind) {
+                    TokenRenewal.K_RENEWED -> "success"
+                    TokenRenewal.K_FAILED, TokenRenewal.K_WAITING -> "warning"
+                    else -> "error"
+                }
+                card.addView(row(top = 4) {
+                    addView(text(item.nickname.ifBlank { item.uid }, Tokens.TEXT_XS, true), weighted())
+                    addView(text(item.message.ifBlank { item.kind }, Tokens.TEXT_XS, false, tone), lp(-2, -2, start = 8))
+                })
+            }
+        }
+        return card
+    }
+
+    /** 手动「一键续期全部账号」：**按需**续期，主线程 CAS 占住 [TokenRenewal.busy] 后后台跑。 */
+    private fun runRenewAll() {
+        if (TraeAuthStore.list(this).isEmpty()) { toast("还没有账号，先登录一个再说"); return }
+        if (BatchCheckin.busy.get()) { toast("签到进行中，稍后再试"); return }
+        if (quotaBulkBusy.get()) { toast("正在刷新积分，稍后再试"); return }
+        if (!TokenRenewal.busy.compareAndSet(false, true)) { toast("续期正在进行中…"); return }
+        // 立刻重绘：按钮变「续期中…」并禁用，进度行显示在卡片里（保持滚动位置，不弹回页首）
+        renderKeepingScroll(Page.ACCOUNT)
+        toast("开始检查 Token 续期…")
+        thread(name = "token-renew-batch") {
+            val s = try {
+                TokenRenewal.runManualHeld(this@MainActivity) { done, all ->
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        renewProgressRef?.text = "正在检查 $done/$all…"
+                    }
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "一键续期异常: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            } finally {
+                TokenRenewal.busy.set(false)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (s == null) {
+                    toast("续期异常，请重试")
+                    redraw()
+                    return@runOnUiThread
+                }
+                toast(TokenRenewal.summaryText(s))
+                // 停在账号页（含账号详情二级页）就原地刷新；停在别的 Tab 不打扰
+                if (currentPage == Page.ACCOUNT) redraw()
+            }
+        }
+    }
+
+    /** 账号详情页「立即续期此账号」：不强制，仍由状态机判断（未进窗口=无需续期）。 */
+    private fun renewSingle(meta: TraeAuthStore.AccountMeta) {
+        if (BatchCheckin.busy.get()) { toast("签到进行中，稍后再试"); return }
+        if (quotaBulkBusy.get()) { toast("正在刷新积分，稍后再试"); return }
+        if (!TokenRenewal.busy.compareAndSet(false, true)) { toast("续期正在进行中…"); return }
+        val name = meta.nickname.ifBlank { meta.uid }
+        toast("正在检查 $name 的 Token…")
+        thread(name = "token-renew-single") {
+            val item = try {
+                TokenRenewal.renewSingleHeld(this@MainActivity, meta.uid)
+            } catch (e: Exception) {
+                android.util.Log.w("MainActivity", "单账号续期异常: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            } finally {
+                TokenRenewal.busy.set(false)
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                val it = item ?: run { toast("续期异常，请重试"); return@runOnUiThread }
+                toast(when (it.kind) {
+                    TokenRenewal.K_RENEWED -> "续期成功：$name"
+                    TokenRenewal.K_SKIPPED -> "无需续期，Token 仍有效"
+                    TokenRenewal.K_FAILED, TokenRenewal.K_WAITING -> "${it.message.ifBlank { "续期失败" }}（稍后自动重试）"
+                    else -> it.message.ifBlank { "需重新登录" }
+                })
+                redraw()
+            }
+        }
+    }
+
+    /** 上次续期时间的短文案（今天只写时分，其余带日期）。 */
+    private fun renewTimeLabel(atMs: Long): String {
+        if (atMs <= 0L) return "—"
+        val tf = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(atMs))
+        val today = SimpleDateFormat("MM-dd", Locale.getDefault()).format(Date())
+        return if (tf.startsWith(today)) "今天 ${tf.substringAfter(' ')}" else tf
+    }
+
+    /** 详情页「上次续期」KV 行的值：如实描述状态机最后一次结果。 */
+    private fun renewHistoryText(st: TokenRenewal.RenewState): String = when (st.status) {
+        "" -> "暂无记录"
+        TokenRenewal.ST_OK -> "成功 · ${renewTimeLabel(st.lastOkAt)}" +
+            if (st.lastError.isNotBlank()) "（${st.lastError}）" else ""
+        TokenRenewal.ST_FAILED -> "失败：${st.lastError.ifBlank { "原因未知" }} · ${renewTimeLabel(st.lastAttemptAt)}"
+        TokenRenewal.ST_DEAD -> "失败：需重新登录 · ${renewTimeLabel(st.lastAttemptAt)}"
+        TokenRenewal.ST_NO_REFRESH -> "未续期（缺少 refreshToken）"
+        else -> "暂无记录"
+    }
+
     /** 选定时时刻：TimePickerDialog（系统组件，风格差异可接受；本地时区）。 */
     private fun promptPickTime() {
         val cur = BatchCheckin.timeText(this).split(":").map { it.toIntOrNull() ?: 0 }
@@ -1863,6 +2051,8 @@ class MainActivity : Activity() {
      */
     private fun runBatchCheckin() {
         if (TraeAuthStore.activeUid(this) == null) { toast("未登录 Trae，请先登录"); return }
+        if (TokenRenewal.busy.get()) { toast("Token 续期进行中，稍后再试"); return }
+        if (quotaBulkBusy.get()) { toast("正在刷新积分，稍后再试"); return }
         if (BatchCheckin.busy.get()) { toast("签到正在进行中…"); return }
         if (!BatchCheckin.busy.compareAndSet(false, true)) { toast("签到正在进行中…"); return }
         toast("开始批量签到…")
@@ -1902,6 +2092,8 @@ class MainActivity : Activity() {
      * 现在真执行：后台线程跑，结果 toast 报 ok/already/fail，并原地刷新详情页。
      */
     private fun checkinSingle(meta: TraeAuthStore.AccountMeta) {
+        if (TokenRenewal.busy.get()) { toast("Token 续期进行中，稍后再试"); return }
+        if (quotaBulkBusy.get()) { toast("正在刷新积分，稍后再试"); return }
         if (!BatchCheckin.busy.compareAndSet(false, true)) { toast("签到正在进行中…"); return }
         toast("正在签到 ${meta.nickname.ifBlank { meta.uid }}…")
         thread(name = "checkin-single") {
@@ -2015,15 +2207,7 @@ class MainActivity : Activity() {
         accountCheckin = null
     }
 
-    /** Token 是否需要续期：过期则需重新登录，临近则由后台自动用 refresh 续期。 */
-    private fun tokenRenewLabel(expiresAt: Long): String {
-        if (expiresAt <= 0L) return "未知（无到期信息）"
-        val remainSec = expiresAt - System.currentTimeMillis() / 1000
-        return if (remainSec <= 0) "已过期 · 需重新登录"
-        else if (remainSec <= SIXTY_MINUTES_SEC) "临近到期 · 将自动续期"
-        else "有效"
-    }
-
+    
     // ------------------------------------------------------------------
     // 模型（对齐设计稿 models.html：搜索 + 工具条 + 一张卡里的行式列表）
     // ------------------------------------------------------------------
@@ -2629,14 +2813,27 @@ class MainActivity : Activity() {
             isActive, accountCheckin,
             BatchCheckin.lastRunToday(this@MainActivity), BatchCheckin.lastResults(this@MainActivity), meta.uid,
         )
+        // Token 状态统一由 TokenRenewal.uiStatus 派生：远未到期=有效 / 7 天内=将续期 /
+// 已过期·待续期 / 续期失败 / 需重新登录 / 无法续期 / 到期未知，详情页与列表、卡片同口径。
+        val status = TokenRenewal.uiStatus(this@MainActivity, meta)
+        val state = TokenRenewal.stateOf(this@MainActivity, meta.uid)
         addView(glassCard(topMargin = 2) {
             addView(labelValue("UID", meta.uid, monoValue = true), top(0))
             addView(labelValue("区域", "${regionLabel(meta.region)}（${meta.region.id.uppercase()}）"), top(6))
             addView(labelValue("积分", accountCreditLine(balance, checkinLabel, reward)), top(6))
             addView(labelValue("积分到期", creditExpiryText(meta.uid)), top(6))
-            addView(labelValue("Token", tokenRenewLabel(meta.expiresAt), colorValue =
-                if (meta.expiresAt > 0 && tokenRenewLabel(meta.expiresAt) == "有效") "success" else null), top(6))
+            addView(labelValue("Token", status.label, colorValue = status.tone), top(6))
             addView(labelValue("Token 到期", formatExp(meta.expiresAt), monoValue = true), top(6))
+            addView(labelValue("自动续期", when {
+                status.dead -> "已暂停 · 需重新登录"
+                state.status == TokenRenewal.ST_NO_REFRESH -> "不可用（缺少 refreshToken）"
+                else -> "开启 · 到期前 7 天"
+            }), top(6))
+            addView(labelValue("上次续期", renewHistoryText(state), colorValue = when (state.status) {
+                TokenRenewal.ST_DEAD -> "error"
+                TokenRenewal.ST_FAILED -> "warning"
+                else -> null
+            }), top(6))
             addView(labelValue("存储", "AndroidKeyStore 加密"), top(6))
         })
 
@@ -2644,6 +2841,18 @@ class MainActivity : Activity() {
             if (isActive) "当前使用中" else "切换到此账号",
             style = BtnStyle.PRIMARY, enabled = !isActive,
         ) { switchAccount(meta) })
+
+        // 单账号立即续期：按需语义（未进 7 天窗口=无需续期，不硬打上游）；需重新登录时置灰
+        val renewBusy = TokenRenewal.busy.get()
+        addView(ghostBtn(
+            when {
+                status.dead -> "需重新登录后启用续期"
+                renewBusy -> "续期中…"
+                else -> "立即续期此账号"
+            },
+            full = true,
+            enabled = !status.dead && !renewBusy && !BatchCheckin.busy.get() && !quotaBulkBusy.get(),
+        ) { renewSingle(meta) }, top(Tokens.SPACE_2))
 
         addView(row(top = Tokens.SPACE_2) {
             addView(ghostBtn("单独签到", full = true) { checkinSingle(meta) },
@@ -3854,6 +4063,11 @@ class MainActivity : Activity() {
             toast("签到进行中，稍后再试")
             return
         }
+        if (TokenRenewal.busy.get()) {
+            quotaBulkBusy.set(false)
+            toast("Token 续期进行中，稍后再试")
+            return
+        }
         quotaBulkLabel?.text = "刷新中…"
         thread(name = "quota-bulk") {
             val metas = Gateway.locked { TraeAuthStore.list(this@MainActivity) }
@@ -3868,7 +4082,7 @@ class MainActivity : Activity() {
                 // 逐个之间歇一下：连续 5 次上游往返太快容易撞设备维度风控（9074 那类）
                 if (i > 0) runCatching { Thread.sleep(400) }
                 try {
-                    val token = TraeAuthApi.validTokenForUid(this@MainActivity, meta.uid, 3600)
+                    val token = TraeAuthApi.validTokenForUid(this@MainActivity, meta.uid, TraeAuthApi.RENEW_AHEAD_SEC)
                     if (!token.isNullOrBlank()) {
                         val u = TraeUpstream.fetchUsageDetail(token, meta.uid, meta.region)
                         if (u != null) {
@@ -4211,7 +4425,8 @@ class MainActivity : Activity() {
             // 整个进程 —— 必须兜住，失败时 UI 走「未加载/未登录」展示，用户重新登录即可。
             runCatching {
                 Gateway.locked {
-                    TraeAuthApi.restartWithValidToken(this, skewSec = SIXTY_MINUTES_SEC)
+                    // 与 credProvider 共用 RENEW_AHEAD_SEC（7 天）：阈值只此一处，别再各写 3600
+                    TraeAuthApi.restartWithValidToken(this, skewSec = TraeAuthApi.RENEW_AHEAD_SEC)
                 }
             }.onFailure { e ->
                 android.util.Log.w("MainActivity", "token 刷新失败: ${e.javaClass.simpleName}: ${e.message}")
@@ -4254,6 +4469,7 @@ class MainActivity : Activity() {
         modelsRefreshApply = null
         modelsListPulse = null
         monitorApply = null
+        renewProgressRef = null
         refreshLabelRef = null
         // 还开着的应用内弹窗：不关就是窗口泄漏，下次进来还会看到一块没主的半透明面板
         liveDialogs.toList().forEach { runCatching { it.dismiss() } }
@@ -4276,11 +4492,14 @@ class MainActivity : Activity() {
 
     /** unix 秒 → "yyyy-MM-dd HH:mm（剩余 x 天/即将过期）" 人性化显示。 */
     private fun formatExp(epochSec: Long): String {
+        // 到期未知（0/负数）如实写「未知」：别格式化成 1970 年误导用户
+        if (epochSec <= 0L) return "未知"
         val tf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         val s = tf.format(Date(epochSec * 1000))
         // 与账号页同一口径（tokenDaysLeft），别再自己算小数天
         val days = tokenDaysLeft(epochSec)
-        val label = if (days >= 1) "剩 $days 天" else "即将过期"
+        val label = if (epochSec <= System.currentTimeMillis() / 1000) "已过期"
+        else if (days >= 1) "剩 $days 天" else "即将过期"
         return "$s（$label）"
     }
 

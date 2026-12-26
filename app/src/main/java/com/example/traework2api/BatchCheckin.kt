@@ -295,10 +295,12 @@ object BatchCheckin {
             // 续期/取 token 走后台统一入口：锁内续期、不切 active、不翻全局区域。
             // 以前这里自己抄了一份"过期就 exchangeToken 再 updateTokens/updateMeta"，
             // 与 CreditMonitor 里那份重复，且必须在 runAll 的大锁里才不会撞轮换。
-            val token = TraeAuthApi.validTokenForUid(ctx, meta.uid, 3600)
+            val token = TraeAuthApi.validTokenForUid(ctx, meta.uid, TraeAuthApi.RENEW_AHEAD_SEC)
             if (token.isNullOrBlank()) {
-                return PerAccount(meta.uid, name, "fail", -1,
-                    "取不到有效 token（已过期且无法自动续期），需重新登录")
+                // 区分"登录真的失效"与"续期暂时失败"：前者让用户重登，后者别误导去重登
+                val msg = if (TokenRenewal.isBlocked(ctx, meta)) "登录已失效，需重新登录"
+                else "取不到有效 token（续期失败），请稍后重试或重新登录"
+                return PerAccount(meta.uid, name, "fail", -1, msg)
             }
             // 先查状态再决定发不发 claim（照抄单账号路径的纪律）
             // fetchCheckin 也会因上游业务失败（code!=0，如 token 失效回 1001）返回 null，

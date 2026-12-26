@@ -313,6 +313,23 @@ object TraeAuthStore {
     /** 读取**当前账号**的凭证；无账号或解密失败返回 null。 */
     fun load(context: Context): Cred? = activeUid(context)?.let { loadByUid(context, it) }
 
+    /**
+     * 指定账号的一致会话（meta + 双密文 + 解密后的 [Cred]）。
+     *
+     * 给后台续期用（[TokenRenewal]）：与 [loadActiveSession] 同构，**只读、不修 active**。
+     * 账号不存在 / 密文缺失 / 解密失败返回 [SessionResult.NotFound]。
+     */
+    fun loadSessionByUid(context: Context, uid: String): SessionResult {
+        val t = synchronized(indexLock) { cipherTripleLocked(context, uid) } ?: return SessionResult.NotFound
+        val access = runCatching { decrypt(t.access) }.getOrNull()?.takeIf { it.isNotBlank() }
+            ?: return SessionResult.NotFound
+        val refresh = runCatching { decrypt(t.refresh) }.getOrNull().orEmpty()
+        return SessionResult.Success(
+            Cred(access, refresh, t.meta.expiresAt, t.meta.uid, t.meta.nickname, t.meta.regionId),
+            t.access, t.refresh,
+        )
+    }
+
     /** 读取指定账号的凭证；不存在或解密失败返回 null。锁内取密文、锁外解密。 */
     fun loadByUid(context: Context, uid: String): Cred? {
         val t = synchronized(indexLock) { cipherTripleLocked(context, uid) } ?: return null
@@ -338,6 +355,8 @@ object TraeAuthStore {
                 accessKey(cred.uid) to encA,
                 refreshKey(cred.uid) to encR,
                 KEY_ACTIVE to cred.uid,
+                // 重新登录 = 新凭据：清掉旧的续期状态（死标/失败退避），同一事务提交
+                renewKey(cred.uid) to null,
             ),
         ) { metas ->
             val i = metas.indexOfFirst { it.uid == cred.uid }
@@ -528,6 +547,7 @@ object TraeAuthStore {
         val ed = p.edit()
             .remove(accessKey(uid))
             .remove(refreshKey(uid))
+            .remove(renewKey(uid))
             .putString(KEY_INDEX, toJson(left).toString())
         if (wasActive) ed.putString(KEY_ACTIVE, left.firstOrNull()?.uid.orEmpty())
         if (!ed.commit()) {
@@ -818,6 +838,8 @@ object TraeAuthStore {
             for ((entry, encA, encR) in toWrite) {
                 ed.putString(accessKey(entry.cred.uid), encA)
                 ed.putString(refreshKey(entry.cred.uid), encR)
+                // 导入覆盖 = 凭据被替换：清掉旧续期状态，避免旧"需重新登录"标挂在新凭据上
+                ed.remove(renewKey(entry.cred.uid))
             }
             ed.putString(KEY_INDEX, toJson(metas).toString())
             if (finalActive != null && finalActive != curActive) ed.putString(KEY_ACTIVE, finalActive)
@@ -844,6 +866,12 @@ object TraeAuthStore {
 
     private fun accessKey(uid: String) = "trae_acc_${uid}_access"
     private fun refreshKey(uid: String) = "trae_acc_${uid}_refresh"
+
+    /**
+     * 续期状态键（[TokenRenewal] 写入）。与账号数据同在 traework2api_prefs；
+     * 重新登录 / 导入覆盖 / 删除账号时在这里同一个事务里删掉，避免旧状态残留。
+     */
+    internal fun renewKey(uid: String) = "trae_renew_${uid}"
 
     /** 0.4.74 遗留的 DeviceProof 键（代码已删，仅剩持久化数据需清理）。 */
     private val LEGACY_DP_KEY = Regex("^trae_acc_\\d{5,25}_dp_(state|machine|public|private)$")
