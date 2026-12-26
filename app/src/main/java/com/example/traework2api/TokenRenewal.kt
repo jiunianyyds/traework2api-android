@@ -9,7 +9,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Token 续期编排：**到期前 7 天自动续期**（[TraeAuthApi.RENEW_AHEAD_SEC]）+ 按需手动「一键续期」。
+ * Token 续期编排：**到期前 7 天自动续期**（[TraeAuthApi.RENEW_AHEAD_SEC]），不提供手动续期入口。
  *
  * 为什么单独抽出来：
  *  - 「什么时候该续」「失败了怎么退避」「哪些号已经救不回来（需重新登录）」原来散落在
@@ -38,8 +38,6 @@ object TokenRenewal {
     internal const val UNKNOWN_EXPIRY_COOLDOWN_MS = 12 * 3600_000L
     /** 到期未知但刚续期成功：这段时间内信任刚拿到的新 token（别因为 expiresAt=0 就判死）。 */
     internal const val TRUST_FRESH_MS = 24 * 3600_000L
-    /** 手动连点保护：刚失败 30 秒内再点不重复打上游（退避时间本身对主动点击不生效）。 */
-    internal const val MANUAL_RETRY_FLOOR_MS = 30_000L
 
     /** 瞬时失败退避阶梯：30 分钟 → 2 小时 → 6 小时 → 24 小时封顶。 */
     private val BACKOFF_MS = longArrayOf(30 * 60_000L, 2 * 3600_000L, 6 * 3600_000L, 24 * 3600_000L)
@@ -88,8 +86,8 @@ object TokenRenewal {
     /** 一次批量里单个账号的结果。 */
     data class Item(val uid: String, val nickname: String, val kind: String, val message: String = "")
 
-    /** 一轮续期（手动或自动巡检）的汇总；持久化给卡片显示"上次结果"。 */
-    data class Summary(val atMs: Long, val manual: Boolean, val items: List<Item>) {
+    /** 一轮自动巡检的汇总；持久化给卡片显示"上次结果"。 */
+    data class Summary(val atMs: Long, val items: List<Item>) {
         val renewed: Int get() = items.count { it.kind == K_RENEWED }
         val skipped: Int get() = items.count { it.kind == K_SKIPPED }
         val failed: Int get() = items.count { it.kind == K_FAILED || it.kind == K_WAITING }
@@ -130,7 +128,7 @@ object TokenRenewal {
     /** 内部结果：item 给汇总/UI，token 给网关请求用（本次换到的或仍有效的旧 token）。 */
     private data class Outcome(val item: Item, val token: String?, val networked: Boolean = false)
 
-    /** 全进程同一时刻只允许一轮批量续期（手动/自动共用）；单账号续期经 Gateway.locked 串行。 */
+    /** 全进程同一时刻只允许一轮批量续期；单账号续期经 Gateway.locked 串行。 */
     val busy = AtomicBoolean(false)
 
     // ------------------------------------------------------------------
@@ -175,7 +173,7 @@ object TokenRenewal {
      *  2. 已标 DEAD → 不再请求上游，只返回仍实际有效的旧 token
      *  3. 没有 refreshToken → 记为无法自动续期
      *  4. 刚续期成功（6 小时内）→ 不再换（防上游没推进到期时间造成反复轮换）
-     *  5. 退避/冷却中 → 自动路径跳过；手动点击忽略退避（但 30 秒内不重复打）
+     *  5. 退避/冷却中 → 跳过，等自动重试时间到了再来
      *  6. 其余 → 真正调 ExchangeToken
      */
     internal fun decide(
@@ -186,7 +184,6 @@ object TokenRenewal {
         nowSec: Long,
         nowMs: Long,
         windowSec: Long = TraeAuthApi.RENEW_AHEAD_SEC,
-        manual: Boolean = false,
     ): Plan {
         val usable = usableToken(accessToken, expiresAt, state.lastOkAt, nowMs)
         // 纯时间判断（用传入的 nowSec，不读系统时钟）：自检可以钉边界；语义与 expiredWithin 一致
@@ -197,12 +194,7 @@ object TokenRenewal {
         if (state.lastOkAt > 0L && nowMs - state.lastOkAt in 0 until MIN_OK_GAP_MS) {
             return Plan.Skip(usable, K_SKIPPED, "刚续期过")
         }
-        if (state.nextRetryAt > nowMs) {
-            if (!manual) return Plan.Skip(usable, K_WAITING, "退避中，稍后自动重试")
-            if (nowMs - state.lastAttemptAt < MANUAL_RETRY_FLOOR_MS) {
-                return Plan.Skip(usable, K_WAITING, "刚刚失败，请稍后再试")
-            }
-        }
+        if (state.nextRetryAt > nowMs) return Plan.Skip(usable, K_WAITING, "退避中，稍后自动重试")
         return Plan.Renew(refreshToken)
     }
 
@@ -281,7 +273,7 @@ object TokenRenewal {
      * 真正的续期动作（**必须在 `Gateway.locked` 内**：refresh 轮换只能串行）。
      * 任何异常都在这里转成状态 + item，不再向外抛。
      */
-    private fun renewOneLocked(ctx: Context, uid: String, manual: Boolean): Outcome {
+    private fun renewOneLocked(ctx: Context, uid: String): Outcome {
         val session = TraeAuthStore.loadSessionByUid(ctx, uid)
         if (session !is TraeAuthStore.SessionResult.Success) {
             return Outcome(Item(uid, uid, K_SKIPPED, "账号不存在或凭据解不开"), null)
@@ -293,7 +285,7 @@ object TokenRenewal {
         val nowSec = nowMs / 1000
         return when (val p = decide(
             cred.accessToken, cred.refreshToken, cred.expiresAt, st, nowSec, nowMs,
-            TraeAuthApi.RENEW_AHEAD_SEC, manual,
+            TraeAuthApi.RENEW_AHEAD_SEC,
         )) {
             is Plan.Use -> Outcome(Item(uid, name, K_SKIPPED, "无需续期"), p.token)
             is Plan.Skip -> Outcome(Item(uid, name, p.kind, p.message), p.token)
@@ -380,7 +372,7 @@ object TokenRenewal {
         val nowMs = System.currentTimeMillis()
         val plan = decide(
             cred.accessToken, cred.refreshToken, cred.expiresAt, st, nowMs / 1000, nowMs,
-            windowSec, manual = false,
+            windowSec,
         )
         return when (plan) {
             is Plan.Use -> plan.token
@@ -399,23 +391,15 @@ object TokenRenewal {
         return ensureForSessionLocked(ctx, session, windowSec)
     }
 
-    /** 账号详情页「立即续期」：自己进锁跑单个账号（由调用方占用 [busy]）。 */
-    fun renewSingleHeld(ctx: Context, uid: String, manual: Boolean = true): Item =
-        Gateway.locked { renewOneLocked(ctx, uid, manual).item }
-
     /**
-     * 跑一轮全账号（**调用方已占用 [busy]**）。
+     * 跑一轮全账号自动巡检（**调用方已占用 [busy]**）。
      * 未到窗口的账号纯本地判断（跳过、不发请求）；真正发请求的账号之间串行间隔 [RENEW_ACCOUNT_GAP_MS]。
      */
-    internal fun runBatchHeld(
-        ctx: Context,
-        manual: Boolean,
-        onProgress: ((done: Int, total: Int) -> Unit)? = null,
-    ): Summary {
+    internal fun runBatchHeld(ctx: Context): Summary {
         val metas = Gateway.locked { TraeAuthStore.list(ctx) }
         val items = ArrayList<Item>(metas.size)
         var lastNetworked = false
-        for ((idx, meta) in metas.withIndex()) {
+        for (meta in metas) {
             if (lastNetworked) {
                 var stop = false
                 try {
@@ -430,7 +414,7 @@ object TokenRenewal {
                 if (!meta.region.canLogin) {
                     Outcome(Item(meta.uid, meta.nickname.ifBlank { meta.uid }, K_SKIPPED, "该区域不支持续期"), null)
                 } else {
-                    Gateway.locked { renewOneLocked(ctx, meta.uid, manual) }
+                    Gateway.locked { renewOneLocked(ctx, meta.uid) }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "账号 ${meta.uid} 续期异常: ${e.javaClass.simpleName}: ${e.message}")
@@ -446,20 +430,10 @@ object TokenRenewal {
             }
             lastNetworked = outcome.networked
             items += outcome.item
-            onProgress?.invoke(idx + 1, metas.size)
         }
-        val summary = Summary(System.currentTimeMillis(), manual, items)
+        val summary = Summary(System.currentTimeMillis(), items)
         saveSummary(ctx, summary)
         return summary
-    }
-
-    /** 手动一键续期（按需）：调用方在主线程 CAS 占用 [busy] 后在线程里调；结束时由调用方释放。 */
-    fun runManualHeld(ctx: Context, onProgress: ((done: Int, total: Int) -> Unit)? = null): Summary {
-        return try {
-            runBatchHeld(ctx, manual = true, onProgress = onProgress)
-        } finally {
-            markSweepDone(ctx)
-        }
     }
 
     /**
@@ -474,7 +448,7 @@ object TokenRenewal {
             // 拿到 busy 后再判一次：并发调用者可能刚跑完一轮
             if (System.currentTimeMillis() - lastSweepAt(ctx) < SWEEP_INTERVAL_MS) return null
             markSweepDone(ctx)
-            val s = runBatchHeld(ctx, manual = false, onProgress = null)
+            val s = runBatchHeld(ctx)
             Log.i(TAG, "自动巡检完成：成功 ${s.renewed}，跳过 ${s.skipped}，失败 ${s.failed}，需重新登录 ${s.dead}")
             return s
         } catch (e: Exception) {
@@ -492,7 +466,7 @@ object TokenRenewal {
     }
 
     // ------------------------------------------------------------------
-    // 上次结果（卡片"上次检查/一键续期"行）
+    // 上次结果（卡片"上次自动检查"行）
     // ------------------------------------------------------------------
 
     private fun saveSummary(ctx: Context, s: Summary) {
@@ -500,7 +474,7 @@ object TokenRenewal {
         s.items.forEach {
             arr.put(JSONObject().put("u", it.uid).put("n", it.nickname).put("k", it.kind).put("m", it.message))
         }
-        val obj = JSONObject().put("at", s.atMs).put("manual", s.manual).put("items", arr)
+        val obj = JSONObject().put("at", s.atMs).put("items", arr)
         prefs(ctx).edit().putString(KEY_SUMMARY, obj.toString()).apply()
     }
 
@@ -516,20 +490,8 @@ object TokenRenewal {
                     it.optString("k", K_SKIPPED), it.optString("m", ""),
                 )
             }
-            Summary(o.optLong("at", 0L), o.optBoolean("manual", false), items)
+            Summary(o.optLong("at", 0L), items)
         }.getOrNull()
-    }
-
-    /** 一键续期完成后的 toast 文案（纯函数；自检钉住口径，别出现"成功 0"这种别扭说法）。 */
-    fun summaryText(s: Summary): String {
-        if (s.items.isEmpty()) return "没有可检查的账号"
-        if (s.allValid) return "全部账号 Token 有效，无需续期"
-        val parts = ArrayList<String>(4)
-        if (s.renewed > 0) parts += "成功 ${s.renewed}"
-        if (s.skipped > 0) parts += "跳过 ${s.skipped}"
-        if (s.failed > 0) parts += "失败 ${s.failed}"
-        if (s.dead > 0) parts += "需重新登录 ${s.dead}"
-        return "Token 续期完成：" + parts.joinToString("、")
     }
 
     /** 异常 → 给人看的短句（英文异常信息只进日志，不上界面）。 */
@@ -572,15 +534,15 @@ object TokenRenewal {
             "自检失败：到期未知应尝试续期"
         }
 
-        // 2) DEAD：自动与手动都不再打上游；旧 token 真实有效时继续用
+        // 2) DEAD：不再打上游；旧 token 真实有效时继续用
         val dead = RenewState(status = ST_DEAD)
         val deadExpired = decide("tok", "ref", nowSec - 10, dead, nowSec, nowMs)
         check(deadExpired is Plan.Skip && deadExpired.kind == K_DEAD && deadExpired.token == null) {
             "自检失败：已标死的过期账号必须跳过且不返回 token"
         }
-        val deadValid = decide("tok", "ref", nowSec + 3 * day, dead, nowSec, nowMs, manual = true)
+        val deadValid = decide("tok", "ref", nowSec + 3 * day, dead, nowSec, nowMs)
         check(deadValid is Plan.Skip && deadValid.kind == K_DEAD && deadValid.token == "tok") {
-            "自检失败：已标死但 token 仍有效时应继续用旧 token（手动也不重打上游）"
+            "自检失败：已标死但 token 仍有效时应继续用旧 token（不再重打上游）"
         }
 
         // 3) 无 refreshToken
@@ -601,21 +563,14 @@ object TokenRenewal {
             "自检失败：到期未知且超过信任窗口的 token 不得返回"
         }
 
-        // 5) 瞬时失败退避：自动等退避；手动忽略退避但 30 秒内不重复打
+        // 5) 瞬时失败退避：退避期内跳过；到点后自动重试
         val failed = RenewState(status = ST_FAILED, failCount = 1, lastAttemptAt = nowMs - 5_000L, nextRetryAt = nowMs + 25 * 60_000L)
         val autoWait = decide("tok", "ref", nowSec + 2 * day, failed, nowSec, nowMs)
         check(autoWait is Plan.Skip && autoWait.kind == K_WAITING && autoWait.token == "tok") {
-            "自检失败：退避期内自动路径应跳过（并保留未过期旧 token）"
+            "自检失败：退避期内应跳过（并保留未过期旧 token）"
         }
-        val manualFloor = decide("tok", "ref", nowSec + 2 * day, failed, nowSec, nowMs, manual = true)
-        check(manualFloor is Plan.Skip && manualFloor.kind == K_WAITING) {
-            "自检失败：手动点击在失败 30 秒内不应重复打上游"
-        }
-        val manualLater = decide(
-            "tok", "ref", nowSec + 2 * day,
-            failed.copy(lastAttemptAt = nowMs - 60_000L), nowSec, nowMs, manual = true,
-        )
-        check(manualLater is Plan.Renew) { "自检失败：手动点击应允许重试（超过 30 秒保护）" }
+        val autoDue = decide("tok", "ref", nowSec + 2 * day, failed.copy(nextRetryAt = nowMs - 1L), nowSec, nowMs)
+        check(autoDue is Plan.Renew) { "自检失败：退避时间到了应允许自动重试" }
 
         // 6) 退避阶梯
         check(backoffMs(1) == 30 * 60_000L && backoffMs(2) == 2 * 3_600_000L &&
@@ -653,29 +608,18 @@ object TokenRenewal {
         check(unknownUi.label.contains("未知") && !unknownUi.dead) { "自检失败：到期未知应如实写未知" }
 
         // 8) 汇总口径
-        val sum = Summary(nowMs, true, listOf(
+        val sum = Summary(nowMs, listOf(
             Item("a", "A", K_RENEWED), Item("b", "B", K_SKIPPED), Item("c", "C", K_WAITING),
             Item("d", "D", K_DEAD), Item("e", "E", K_NO_REFRESH),
         ))
         check(sum.renewed == 1 && sum.skipped == 1 && sum.failed == 1 && sum.dead == 2 && sum.changed) {
             "自检失败：汇总计数口径不对"
         }
-        check(Summary(nowMs, false, listOf(Item("a", "A", K_SKIPPED))).allValid) {
+        check(Summary(nowMs, listOf(Item("a", "A", K_SKIPPED))).allValid) {
             "自检失败：全部跳过应视为无需续期"
         }
 
-        // 9) 完成文案
-        check(summaryText(Summary(nowMs, true, listOf(Item("a", "A", K_SKIPPED)))) == "全部账号 Token 有效，无需续期") {
-            "自检失败：全部跳过时应说无需续期"
-        }
-        val mixedText = summaryText(Summary(nowMs, true, listOf(
-            Item("a", "A", K_RENEWED), Item("b", "B", K_FAILED), Item("c", "C", K_DEAD),
-        )))
-        check(mixedText == "Token 续期完成：成功 1、失败 1、需重新登录 1") {
-            "自检失败：完成文案不应出现 0 项或串项：$mixedText"
-        }
-
-        // 10) 异常文案不能漏出英文类名
+        // 9) 异常文案不能漏出英文类名
         check(friendlyError(SocketTimeoutException("x")) == "请求超时") { "自检失败：超时文案" }
     }
 }
