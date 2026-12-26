@@ -1736,6 +1736,7 @@ object TraeUpstream {
             }
         }
         TraeAgentV3Upstream.selfCheck()
+        TraeAgentV5Upstream.selfCheck()
         agentV3RoutingSelfCheck()
         transportRetrySelfCheck()
         android.util.Log.i(TAG, "上游自检全部通过")
@@ -1759,21 +1760,9 @@ object TraeUpstream {
      * 转发到 Trae 并流式转换。每产生一块要写给客户端的内容就调用 [out]（已是完整 `data: ...\n\n`）。
      * 流转结束后（成功/出错）调用 [onResult]：参数为 最终 usage（可能 null）与 错误类型（null=成功）。
      *
-     * 直连未吐正文前若流内报 `4001/4023`（function 与模型不匹配），按候选 function 再试一次。
-     * 仅 CN 个人账号最终零 choices 的 4011 可换 agent-v3 一次；其它错误仍直接给客户端中文错误帧。
-     * agent-v3 完整成功后按 host+uid 内存优先 1 小时，不持久化，也不恢复 remote/v1 云端沙箱。
-     *
-     * 本地按账号排队：名额覆盖整个 chatStream（含候选 function 重试），拿不到名额最多等 60 秒，
-     * 等待可被 [cancel] 打断；超时给中文错误帧，不向客户端暴露半截内容。
-     *
-     * @param region **必须是本次请求所用 token 所属的区域**（`cred.region`），由调用方显式传入。
-     *   以前这里是入口快照 `TraeRegion.current`，但那个全局量会被并发路径改写
-     *   （切账号 / 自动换号 / `restartWithValidToken`），而快照点与真正使用点之间
-     *   隔着可达 180s 的流式窗口 —— 窗口内翻面就会**把 CN 的 token 发到 SG 的 host**
-     *   （账号区域串号）。显式传参后这类竞态从根上不存在。
-     * @param concurrencyLimit 本次请求的每账号并发上限（调用方按发起请求时可用账号数算好：1 路或 2 路）。
-     * @param onQueue 上游每发来一次排队名次（约每 3 秒）就回调一次（后台线程），参数 = 前面还排着多少
-     *   个请求（position-1，0 = 下一个就是你）。节拍/合并/弹窗由 App 侧统一处理，回复正文不写排队文字。
+     * CN 个人非 SaaS 号：默认 V5 原生（`/api/agent/v5/generate`）→ 预输出失败单次回退 V3+Helios；
+     * 绝不回退已对个人号失效的 `llm_utils_chat`，已吐 choices 后绝不换通道重放，取消立即终止。
+     * SG / SaaS token：保持原 `llm_utils_chat` 直连候选路径。
      */
     fun chatStream(
         prepared: JSONObject,
@@ -1798,6 +1787,12 @@ object TraeUpstream {
                     onQueue = onQueue, onQueueEnd = onQueueEnd,
                 )
             },
+            v5 = { attempt, v5Out, result ->
+                TraeAgentV5Upstream.chat(
+                    prepared, traeToken, uid, client, v5Out, cancel, result, attempt,
+                    onQueue = onQueue, onQueueEnd = onQueueEnd,
+                )
+            },
             onResultRaw = onResult,
         )
     }
@@ -1815,6 +1810,7 @@ object TraeUpstream {
         concurrencyLimit: Int,
         direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
         agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+        v5: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit = { _, _, result -> result(null, "agent:ineligible") },
         quiet: Boolean = false,
         wait: ((Long) -> Boolean)? = null,
         onResultRaw: (JSONObject?, String?) -> Unit,
@@ -1857,8 +1853,7 @@ object TraeUpstream {
         var err: String? = null
         try {
             var usage: JSONObject? = null
-            var agentAttempts = 0
-            val eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
+            val cnPersonal = region == TraeRegion.CN && uid.isNotBlank() && !TraeAgentV3Upstream.isSaasToken(traeToken)
             val waitCancellable: (Long) -> Boolean = wait ?: { ms ->
                 cancel?.awaitCancelled(ms) ?: try {
                     Thread.sleep(ms); false
@@ -1905,48 +1900,65 @@ object TraeUpstream {
                 }
             }
 
-            fun runAgent(): Pair<JSONObject?, String?> {
-                agentAttempts++
+            /** 跑一条 agent 通道（V5 或 V3+Helios），统一维护 choices 状态、首字节耗时与日志。 */
+            fun runAgentTransport(
+                label: String,
+                transport: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+            ): Pair<JSONObject?, String?> {
                 val start = System.nanoTime()
                 var firstByteMs: Long? = null
-                val guardedAgent = guardedAgent@{ frame: String ->
-                    if (cancel?.isCancelled == true) return@guardedAgent
+                val guarded: (String) -> Unit = guarded@{ frame ->
+                    if (cancel?.isCancelled == true) return@guarded
                     if (firstByteMs == null) firstByteMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
                     if (frame.contains("\"choices\"")) emitted = true
                     out(frame)
                 }
-                val (agentUsage, agentErr) = runWithRetry("agent", "agent:no_result") { attempt, result ->
-                    agent(attempt, guardedAgent, result)
+                val (u, e) = runWithRetry("agent", "agent:no_result") { attempt, result ->
+                    transport(attempt, guarded, result)
                 }
-                if (agentErr != null) {
-                    TraeAgentV3Upstream.clearPreference(region, uid)
-                    if (!quiet) {
-                        val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-                        val fields = failureLogFields(region, uid, prepared.optString("config_name"), agentAttempts,
-                            agentErr, emitted, firstByteMs, totalMs)
-                        android.util.Log.w(TAG, "agent-v3 任务失败 $fields")
-                    }
+                if (e != null && !quiet) {
+                    val fields = failureLogFields(region, uid, prepared.optString("config_name"), budget.transportRetries + 1,
+                        e, emitted, firstByteMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                    android.util.Log.w(TAG, "$label 失败 $fields")
                 }
-                return agentUsage to agentErr
+                return u to e
             }
 
-            fun finishAgentFailure(agentErr: String): Boolean {
-                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return true }
-                if (agentErr == "cancelled") { onResult(null, "cancelled"); return true }
+            fun finishEmittedFailure(failErr: String): Boolean {
+                if (cancel?.isCancelled == true || failErr == "cancelled") { onResult(null, "cancelled"); return true }
                 if (!emitted) return false
-                if (agentErr != "interrupted") out(errorFrame(soloErrorMessage(agentErr), "upstream_error"))
-                onResult(null, agentErr)
+                if (failErr != "interrupted") out(errorFrame(soloErrorMessage(failErr), "upstream_error"))
+                onResult(null, failErr)
                 return true
             }
 
-            if (eligible && TraeAgentV3Upstream.preferenceActive(region, uid)) {
-                val (agentUsage, agentErr) = runAgent()
-                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-                if (agentErr == null) { onResult(agentUsage, null); return }
-                if (finishAgentFailure(agentErr)) return
-                // 优先任务在 choices 前失败：已清除优先状态，继续原直连链，且本轮不再开第二个任务。
+            if (cnPersonal) {
+                val (v5Usage, v5Err) = runAgentTransport("agent-v5", v5)
+                if (cancel?.isCancelled == true || v5Err == "cancelled") { onResult(null, "cancelled"); return }
+                if (v5Err == null) { onResult(v5Usage, null); return }
+                if (finishEmittedFailure(v5Err)) return
+
+                // V5 预输出失败：只在当前轮无图片（V3 eligible）且错误属于可回退类别时，回退 V3+Helios 一次。
+                // 绝不回退 llm_utils_chat（个人号已实测持续 4011/U002 死亡）。
+                val v3Eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
+                val v5Failure = v5Err ?: budget.lastError ?: "agent:empty"
+                if (v3Eligible && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
+                    if (!quiet) android.util.Log.w(TAG, "agent-v5 预输出失败 err=$v5Failure，回退 agent-v3(Helios) 一次")
+                    val (v3Usage, v3Err) = runAgentTransport("agent-v3", agent)
+                    if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
+                    if (v3Err == null) { onResult(v3Usage, null); return }
+                    if (finishEmittedFailure(v3Err)) return
+                    val finalAgentErr = v3Err ?: v5Failure
+                    out(errorFrame(soloErrorMessage(finalAgentErr), soloErrorCode(finalAgentErr)))
+                    onResult(v3Usage ?: v5Usage, finalAgentErr)
+                    return
+                }
+                out(errorFrame(soloErrorMessage(v5Failure), soloErrorCode(v5Failure)))
+                onResult(v5Usage, v5Failure)
+                return
             }
 
+            // 非 CN 个人号（SG / SaaS token）：保留原 llm_utils_chat 直连候选路径，行为不变。
             val model = prepared.optString("config_name")
             val modelFn = functionOf(ModelsRepo.current(), model)
             val candidates = soloFunctionCandidates(region, modelFn)
@@ -1987,7 +1999,7 @@ object TraeUpstream {
                     if (!quiet) android.util.Log.w(TAG, "直连失败 $failureFields")
                     if (emitted) {
                         // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
-                        // "interrupted" 时 [streamSse] 已经补过 [DONE]，不能再追一个错误帧。
+                        // "interrupted" 时传输层已经补过 [DONE]，不能再追一个错误帧。
                         if (failure != "interrupted") out(errorFrame(soloErrorMessage(failure), "solo_error"))
                         onResult(null, failure)
                         return
@@ -2001,21 +2013,6 @@ object TraeUpstream {
                 }
             }
             if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            if (err == "solo:4011" && !emitted && eligible && agentAttempts == 0 && budget.remaining > 0) {
-                val directUsage = usage
-                val (agentUsage, agentErr) = runAgent()
-                if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-                if (agentErr == null) {
-                    // 只有“直连 4011 后完整成功”建立优先；优先任务自身成功不滑动续期。
-                    TraeAgentV3Upstream.markSuccess(region, uid)
-                    onResult(agentUsage, null)
-                    return
-                }
-                if (finishAgentFailure(agentErr)) return
-                // 任务在 choices 前失败：保留原直连 4011，不能用 agent 错误覆盖 P0 冷却/换号语义。
-                usage = directUsage
-                err = "solo:4011"
-            }
             val finalErr = err ?: budget.lastError ?: "interrupted"
             out(errorFrame(soloErrorMessage(finalErr), soloErrorCode(finalErr)))
             onResult(usage, finalErr)
@@ -2027,11 +2024,15 @@ object TraeUpstream {
         }
     }
 
-    /** 真编排 + 假传输：覆盖 4011 换通道、零重放、优先复位、取消与收尾次数。 */
+    /** 真编排 + 假传输：覆盖 CN 个人号 V5→V3+Helios、绝不回旧直连、零重放、取消，以及 SG/SaaS 原直连路径。 */
     private fun agentV3RoutingSelfCheck() {
         val base = JSONObject().put("config_name", "glm-5").put("model", "glm-5")
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", "hi")))
-        val choice = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"direct\"}}]}\n\n"
+        val choice = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\n"
+        val done = "data: [DONE]\n\n"
+        val usage = JSONObject().put("prompt_tokens", 5).put("completion_tokens", 2).put("total_tokens", 7)
+
+        data class R(val frames: List<String>, val usage: JSONObject?, val err: String?)
 
         fun route(
             uid: String,
@@ -2039,190 +2040,162 @@ object TraeUpstream {
             token: String = "personal",
             request: JSONObject = base,
             cancel: CancelSignal? = null,
-            wait: ((Long) -> Boolean)? = null,
-            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+            wait: ((Long) -> Boolean)? = { false },
+            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
+                { _, _, _, _, cb -> cb(null, "solo:4011") },
             agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
-        ): Triple<List<String>, JSONObject?, String?> {
+            v5: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+        ): R {
             val frames = ArrayList<String>()
             val results = ArrayList<Pair<JSONObject?, String?>>()
             chatStreamWithTransports(
                 request, token, uid, region, frames::add, cancel, {}, {}, 1,
-                direct, agent, quiet = true, wait = wait,
+                direct, agent, v5 = v5, quiet = true, wait = wait,
             ) { u, e -> results.add(u to e) }
-            check(results.size == 1) { "自检失败：agent-v3 fake onResult 必须恰好一次" }
-            check(hasIdleSlot(region, uid, 1)) { "自检失败：agent-v3 fake 后 AccountGate 未释放" }
-            return Triple(frames, results[0].first, results[0].second)
+            check(results.size == 1) { "自检失败：路由 fake onResult 必须恰好一次" }
+            check(hasIdleSlot(region, uid, 1)) { "自检失败：路由 fake 后 AccountGate 未释放" }
+            return R(frames, results[0].first, results[0].second)
         }
 
-        fun agentSuccess(out: (String) -> Unit, result: (JSONObject?, String?) -> Unit) {
-            val raw = "event: thought\ndata: {\"thought\":\"from-agent\"}\n\n" +
+        fun v5Ok(out: (String) -> Unit, cb: (JSONObject?, String?) -> Unit) {
+            out(choice); out(done); cb(usage, null)
+        }
+        fun v3Ok(out: (String) -> Unit, cb: (JSONObject?, String?) -> Unit) {
+            val raw = "event: thought\ndata: {\"thought\":\"from-v3\"}\n\n" +
                 "event: token_usage\ndata: {\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}\n\n" +
                 "event: turn_completion\ndata: {\"task_completion\":true}\n\n"
-            TraeAgentV3Upstream.consume(raw.reader().buffered(), "glm-5", emptySet(), out, null, result)
+            TraeAgentV3Upstream.consume(raw.reader().buffered(), "glm-5", emptySet(), out, null, cb)
         }
+        fun doneCount(frames: List<String>) = frames.sumOf { it.split("data: [DONE]").size - 1 }
+        fun errCount(frames: List<String>) = frames.count { it.contains("\"error\"") }
 
+        // 1. V5 直接成功：不碰 V3、不碰 llm_utils_chat
         run {
-            val uid = "fake-fallback-success"
-            var directCount = 0
-            var agentCount = 0
-            val first = route(uid,
-                direct = { _, _, _, _, result -> directCount++; result(null, "solo:4011") },
-                agent = { _, out, result -> agentCount++; agentSuccess(out, result) })
-            check(directCount == 1 && agentCount == 1 && first.third == null &&
-                first.first.joinToString("").contains("from-agent") && !first.first.joinToString("").contains("4011") &&
-                first.first.count { it == "data: [DONE]\n\n" } == 1 && first.second?.getInt("total_tokens") == 5) {
-                "自检失败：直连 4011 应回落 agent-v3 一次且隐藏原错误"
-            }
-            val second = route(uid,
-                direct = { _, _, _, _, result -> directCount++; result(null, "solo:4011") },
-                agent = { _, out, result -> agentCount++; agentSuccess(out, result) })
-            check(directCount == 1 && agentCount == 2 && second.third == null) {
-                "自检失败：agent-v3 成功后下一请求应优先任务"
-            }
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
-        }
-
-        run {
-            val uid = "fake-no-replay"
-            var agentCount = 0
-            val result = route(uid,
-                direct = { _, _, out, _, callback -> out(choice); callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(agentCount == 0 && result.third == "solo:4011") {
-                "自检失败：choices 后 4011 绝不允许 agent-v3 重放"
+            var v5C = 0; var v3C = 0; var dC = 0
+            val r = route("v5-ok",
+                direct = { _, _, _, _, cb -> dC++; cb(null, "solo:4011") },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, out, cb -> v5C++; v5Ok(out, cb) })
+            check(v5C == 1 && v3C == 0 && dC == 0 && r.err == null && r.usage?.getInt("prompt_tokens") == 5 && doneCount(r.frames) == 1) {
+                "自检失败：CN 个人号应默认走 V5 且不碰 V3/旧直连（v5=$v5C v3=$v3C direct=$dC）"
             }
         }
 
-        // IO 异常现在是可重试的传输错误，见 transportRetrySelfCheck；这里只钉非 4011 不回落 agent-v3。
-        for (code in listOf("solo:1005", "solo:4008", "solo:http:401", "solo:http:429")) {
-            var agentCount = 0
-            val result = route("fake-no-agent-$code",
-                direct = { _, _, _, _, callback -> callback(null, code) },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(agentCount == 0 && result.third == code) { "自检失败：非 4011 不得进入 agent-v3：$code" }
-        }
-        run {
-            var directCount = 0
-            var agentCount = 0
-            route("fake-wrong-function",
-                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4001") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(directCount == 2 && agentCount == 0) { "自检失败：4001 仍只走原 function 候选重试" }
-        }
-
-        run {
-            val uid = "fake-agent-refused"
-            var directCount = 0
-            var agentCount = 0
-            val first = route(uid,
-                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, "agent:empty") })
-            check(first.third == "solo:4011" && first.first.joinToString("").contains("4011") && agentCount == 1) {
-                "自检失败：agent 预 choices 失败必须返回原直连 4011"
-            }
-            val second = route(uid,
-                direct = { _, _, out, _, callback -> directCount++; out(choice); callback(null, null) },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(second.third == null && directCount == 2 && agentCount == 1) {
-                "自检失败：agent 失败后下一请求必须恢复直连优先"
+        // 2. V5 预输出失败回退 V3+Helios 一次且绝不回旧直连（非传输退避类错误）
+        for (code in listOf("agent:4011", "agent:empty", "agent:5100010", "agent:http:500")) {
+            var v5C = 0; var v3C = 0; var dC = 0
+            val r = route("v5-fb-$code",
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, out, cb -> v3C++; v3Ok(out, cb) },
+                v5 = { _, _, cb -> v5C++; cb(null, code) })
+            check(v5C == 1 && v3C == 1 && dC == 0 && r.err == null &&
+                r.frames.joinToString("").contains("from-v3") && errCount(r.frames) == 0 && doneCount(r.frames) == 1) {
+                "自检失败：V5 $code 预输出失败应单次回退 V3+Helios 且不回旧直连（v5=$v5C v3=$v3C direct=$dC err=${r.err}）"
             }
         }
 
+        // 3. 两端都失败：最终错误码与单次错误帧，绝不回旧直连；4011 分类为 FAIL_FAST（不冷却号不换号）
         run {
-            val uid = "fake-priority-reset"
-            var directCount = 0
-            var agentCount = 0
-            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
-            val first = route(uid,
-                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, "agent:empty") })
-            check(directCount == 1 && agentCount == 1 && first.third == "solo:4011") {
-                "自检失败：优先任务失败后本轮不得重复开任务"
+            var v5C = 0; var v3C = 0; var dC = 0
+            val r = route("v5-v3-both-fail",
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, _, cb -> v3C++; cb(null, "agent:4011") },
+                v5 = { _, _, cb -> v5C++; cb(null, "agent:4011") })
+            check(v5C == 1 && v3C == 1 && dC == 0 && r.err == "agent:4011" && errCount(r.frames) == 1 && doneCount(r.frames) == 1 &&
+                LocalFakeServer.classifyUpstreamError("agent:4011") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
+                LocalFakeServer.classifyUpstreamError("agent:access_rejected") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
+                LocalFakeServer.classifyUpstreamError("agent:4008") == LocalFakeServer.Companion.UpstreamAction.SWITCH_ACCOUNT &&
+                soloErrorCode("agent:4011") == "rate_limit" && soloErrorMessage("agent:access_rejected").contains("风控")) {
+                "自检失败：V5 与 V3 同败时不得回旧直连、4011 不冷却号（err=${r.err} v3=$v3C d=$dC）"
             }
-            check(!TraeAgentV3Upstream.preferenceActive(TraeRegion.CN, uid)) {
-                "自检失败：优先任务失败应立即清除一小时状态"
-            }
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
         }
 
-        run {
-            val uid = "fake-agent-post-choices"
-            var directCount = 0
-            var agentCount = 0
-            val result = route(uid,
-                direct = { _, _, _, _, callback -> directCount++; callback(null, "solo:4011") },
-                agent = { _, out, callback ->
-                    agentCount++
-                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
-                    callback(null, "agent:4026")
-                })
-            check(directCount == 1 && agentCount == 1 && result.third == "agent:4026" &&
-                result.first.joinToString("").split("data: [DONE]").size - 1 == 1) {
-                "自检失败：agent 吐 choices 后失败不得回 direct 或重复 DONE"
+        // 4. access_rejected（U001/U002 非 4011）与额度 4008 不在 V5→V3 回退名单：快速终止、不乱切通道
+        for (code in listOf("agent:access_rejected", "agent:4008", "agent:1005", "agent:content_security", "agent:image_remote")) {
+            var v3C = 0; var dC = 0; var v5C = 0
+            val r = route("v5-nofb-$code",
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, code) })
+            check(v5C == 1 && v3C == 0 && dC == 0 && r.err == code) {
+                "自检失败：$code 不应在 V5→V3 通道间来回跳（v5=$v5C v3=$v3C err=${r.err}）"
             }
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
         }
 
+        // 5. V5 已吐 choices 后失败：绝不回 V3 或 direct、不重复 DONE
         run {
-            val image = JSONObject(base.toString()).put("messages", JSONArray().put(JSONObject()
-                .put("role", "user").put("content", JSONArray().put(JSONObject().put("type", "image_url")))))
-            var agentCount = 0
-            route("fake-current-image", request = image,
-                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            route("fake-sg", region = TraeRegion.SG,
-                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
+            var v5C = 0; var v3C = 0; var dC = 0
+            val r = route("v5-post-choices",
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, out, cb -> v5C++; out(choice); cb(null, "agent:4011") })
+            check(v5C == 1 && v3C == 0 && dC == 0 && r.err == "agent:4011" &&
+                r.frames[0] == choice && errCount(r.frames) == 1 && doneCount(r.frames) == 1) {
+                "自检失败：V5 吐 choices 后失败不得重放（v5=$v5C v3=$v3C d=$dC）"
+            }
+        }
+
+        // 6. 当前轮含图片：V5 负责；V5 失败绝不丢图回 V3（V3 flatten 会排除图片）
+        run {
+            val imgReq = JSONObject(base.toString()).put("messages", JSONArray().put(JSONObject()
+                .put("role", "user").put("content", JSONArray()
+                    .put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/png;base64,AAAA"))))))
+            var v5C = 0; var v3C = 0; var dC = 0
+            val ok = route("img-ok", request = imgReq,
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, out, cb -> v5C++; v5Ok(out, cb) })
+            val fail = route("img-fail", request = imgReq,
+                direct = { _, _, _, _, cb -> dC++; cb(null, null) },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, "agent:4011") })
+            check(ok.err == null && fail.err == "agent:4011" && v5C == 2 && v3C == 0 && dC == 0) {
+                "自检失败：图片请求必须只走 V5，不得丢图回 V3/direct（v5=$v5C v3=$v3C d=$dC）"
+            }
+        }
+
+        // 7. SaaS token / SG 区域：保持原 llm_utils_chat 直连，不进 V5/V3；4001 候选 function 重试保留
+        run {
             val payload = android.util.Base64.encodeToString("{\"scope\":\"saas\"}".toByteArray(),
                 android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
-            route("fake-saas", token = "x.$payload.x",
-                direct = { _, _, _, _, callback -> callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(agentCount == 0) { "自检失败：当前图片/SG/SaaS 必须保持原直连路径" }
+            var v5C = 0; var v3C = 0; var dC = 0
+            route("saas-cn", token = "x.$payload.x",
+                direct = { _, _, out, _, cb -> dC++; out(choice); cb(usage, null) },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, null) })
+            val sg4011 = route("sg-4011", region = TraeRegion.SG,
+                direct = { _, _, _, _, cb -> dC++; cb(null, "solo:4011") },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, null) })
+            check(v5C == 0 && v3C == 0 && dC == 2 && sg4011.err == "solo:4011") { "自检失败：SaaS/SG 必须保持原直连路径" }
+            var sg4001 = 0
+            val sgWrongFn = route("sg-4001", region = TraeRegion.SG,
+                direct = { _, _, _, _, cb -> sg4001++; cb(null, "solo:4001") },
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, null) })
+            check(sg4001 == 2 && v3C == 0 && v5C == 0 && sgWrongFn.err == "solo:4001") { "自检失败：SG 4001 function 候选切换保留" }
         }
 
+        // 8. 取消优先：首帧前取消 0 出站；流中取消不晚发、不回 V3/direct、不补 DONE
         run {
-            val uid = "fake-cancel-switch"
-            val cancel = CancelSignal()
-            var agentCount = 0
-            val result = route(uid, cancel = cancel,
-                direct = { _, _, _, _, callback -> cancel.cancel(); callback(null, "solo:4011") },
-                agent = { _, _, callback -> agentCount++; callback(null, null) })
-            check(result.third == "cancelled" && agentCount == 0) {
-                "自检失败：切通道前取消不得启动 agent-v3"
-            }
-        }
-        run {
-            val uid = "fake-cancel-task"
-            val cancel = CancelSignal()
-            var directCount = 0
-            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
-            val result = route(uid, cancel = cancel,
-                direct = { _, _, _, _, callback -> directCount++; callback(null, null) },
-                agent = { _, out, callback ->
-                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
-                    cancel.cancel()
-                    out("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"}}]}\n\n")
-                    callback(null, "cancelled")
+            val c1 = CancelSignal().apply { cancel() }
+            var v5C = 0; var v3C = 0
+            val pre = route("cancel-pre", cancel = c1,
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, _, cb -> v5C++; cb(null, null) })
+            check(pre.err == "cancelled" && v5C == 0 && v3C == 0 && pre.frames.isEmpty()) { "自检失败：首帧前取消必须 0 出站" }
+
+            val c2 = CancelSignal()
+            val mid = route("cancel-mid", cancel = c2,
+                agent = { _, _, cb -> v3C++; cb(null, null) },
+                v5 = { _, out, cb ->
+                    out(choice); c2.cancel()
+                    out("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n")
+                    cb(null, "cancelled")
                 })
-            check(result.third == "cancelled" && directCount == 0 &&
-                !result.first.joinToString("").contains("late") && result.first.none { it == "data: [DONE]\n\n" }) {
-                "自检失败：任务输出中取消不得晚发、回 direct 或补 DONE"
+            check(mid.err == "cancelled" && v3C == 0 && doneCount(mid.frames) == 0 && mid.frames.size == 1) {
+                "自检失败：流中取消不得晚发、回退或补 DONE"
             }
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
-        }
-        run {
-            val uid = "fake-cancel-before-first-frame"
-            val cancel = CancelSignal()
-            var directCount = 0
-            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
-            val result = route(uid, cancel = cancel,
-                direct = { _, _, _, _, callback -> directCount++; callback(null, null) },
-                agent = { _, _, callback -> cancel.cancel(); callback(null, "cancelled") })
-            check(result.third == "cancelled" && directCount == 0 && result.first.isEmpty()) {
-                "自检失败：任务等待首帧时取消不得输出或回 direct"
-            }
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
         }
     }
 
@@ -2236,21 +2209,24 @@ object TraeUpstream {
 
         fun route(
             uid: String,
+            region: TraeRegion = TraeRegion.SG,
             request: JSONObject = base,
             cancel: CancelSignal? = null,
             wait: ((Long) -> Boolean)? = null,
             direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
             agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
                 { _, _, result -> result(null, "agent:empty") },
+            v5: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
+                { _, _, result -> result(null, "agent:empty") },
         ): Triple<List<String>, JSONObject?, String?> {
             val frames = ArrayList<String>()
             val results = ArrayList<Pair<JSONObject?, String?>>()
             chatStreamWithTransports(
-                request, "personal", uid, TraeRegion.CN, frames::add, cancel, {}, {}, 1,
-                direct, agent, quiet = true, wait = wait,
+                request, "personal", uid, region, frames::add, cancel, {}, {}, 1,
+                direct, agent, v5 = v5, quiet = true, wait = wait,
             ) { u, e -> results.add(u to e) }
             check(results.size == 1) { "自检失败：传输退避后 onResult 必须恰好一次" }
-            check(hasIdleSlot(TraeRegion.CN, uid, 1)) { "自检失败：传输退避后 AccountGate 未释放" }
+            check(hasIdleSlot(region, uid, 1)) { "自检失败：传输退避后 AccountGate 未释放" }
             return Triple(frames, results[0].first, results[0].second)
         }
 
@@ -2268,39 +2244,36 @@ object TraeUpstream {
                 "自检失败：HTTP $code 应退避重试到预算 3 次（delays=$delays calls=$calls err=${r.third}）"
             }
         }
-        // 优先 agent-v3 的 503：同一逻辑任务内传输重试 3 次，不产生第二个逻辑回落
+        // V5 的 503：传输退避吃满请求预算 3 次（503 可重试），耗尽后不再开 V3 也不回旧直连
         run {
-            val uid = "retry-agent-http"
             val delays = ArrayList<Long>()
-            var agentCalls = 0
+            var v5Calls = 0
+            var v3Calls = 0
             var directCalls = 0
-            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
-            val r = route(uid, wait = { delays.add(it); false },
+            val r = route("retry-v5-http", region = TraeRegion.CN, wait = { delays.add(it); false },
                 direct = { _, _, _, _, cb -> directCalls++; cb(null, "solo:4011") },
-                agent = { _, _, cb -> agentCalls++; cb(null, "agent:http:503") })
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
-            check(agentCalls == 3 && directCalls == 0 && delays.size == 2 && r.third == "agent:http:503") {
-                "自检失败：优先 agent-v3 的 503 应在同一次逻辑任务内重试到预算耗尽"
+                agent = { _, _, cb -> v3Calls++; cb(null, "agent:empty") },
+                v5 = { _, _, cb -> v5Calls++; cb(null, "agent:http:503") })
+            check(v5Calls == 3 && v3Calls == 0 && directCalls == 0 && delays.size == 2 && r.third == "agent:http:503") {
+                "自检失败：V5 503 应在请求预算 3 次内重试，不得再开 V3 或直连（v5=$v5Calls v3=$v3Calls direct=$directCalls）"
             }
         }
-        // 首帧静默最多原地重试 1 次：优先 agent 连撞两次 silent 即停并清优先，保留剩余预算给直连，总出站不越预算 3 次
+        // V5 首帧静默最多原地重试 1 次（V5=2 次）；随后剩余 1 次预算给 V3+Helios 回落，total<=3 且不碰 direct
         run {
-            val uid = "retry-agent-silent-cap"
             val delays = ArrayList<Long>()
-            var agentCalls = 0
+            var v5Calls = 0
+            var v3Calls = 0
             var directCalls = 0
             check(AGENT_FIRST_EVENT_TIMEOUT_MS in 5_000L..10_000L && AGENT_FIRST_EVENT_TIMEOUT_MS < FIRST_EVENT_TIMEOUT_MS) {
                 "自检失败：agent 首帧静默阈值必须小于直连阈值且在 5–10s 区间内"
             }
-            TraeAgentV3Upstream.markSuccess(TraeRegion.CN, uid)
-            val r = route(uid, wait = { delays.add(it); false },
+            val r = route("retry-v5-silent-cap", region = TraeRegion.CN, wait = { delays.add(it); false },
                 direct = { _, _, _, _, cb -> directCalls++; cb(null, "solo:4011") },
-                agent = { _, _, cb -> agentCalls++; cb(null, "agent:silent") })
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, uid)
-            check(agentCalls == 2 && directCalls == 1 && delays.size == 1 && r.third == "solo:4011" &&
-                agentCalls + directCalls == 3 && !TraeAgentV3Upstream.preferenceActive(TraeRegion.CN, uid) &&
-                errorFrames(r.first) == 1 && doneFrames(r.first) == 1) {
-                "自检失败：连续首帧静默应最多重试 1 次并保留预算给直连（agent=$agentCalls direct=$directCalls delays=${delays.size} err=${r.third}）"
+                agent = { _, _, cb -> v3Calls++; cb(null, "agent:4011") },
+                v5 = { _, _, cb -> v5Calls++; cb(null, "agent:silent") })
+            check(v5Calls == 2 && v3Calls == 1 && directCalls == 0 && delays.size == 1 &&
+                r.third == "agent:4011" && errorFrames(r.first) == 1 && doneFrames(r.first) == 1) {
+                "自检失败：V5 连续首帧静默应最多重试 1 次后单次回落 V3（v5=$v5Calls v3=$v3Calls d=$directCalls err=${r.third}）"
             }
         }
         // IO 异常可重试；非 IO 异常（参数/解析错）不重试
@@ -2387,17 +2360,19 @@ object TraeUpstream {
                 "自检失败：已输出 choices 后绝不重放，只补一次错误帧收尾"
             }
         }
-        // 4011 回落仍只一次逻辑任务；agent 传输重试共享同一预算
+        // V5 4011 后单次回落 V3+Helios，V3 silent 重试与 V5 共享同一请求级预算（1+2=3），绝不回旧直连
         run {
             val delays = ArrayList<Long>()
             var directCalls = 0
+            var v5Calls = 0
             var agentCalls = 0
-            val r = route("retry-4011-budget", wait = { delays.add(it); false },
+            val r = route("retry-4011-budget", region = TraeRegion.CN, wait = { delays.add(it); false },
                 direct = { _, _, _, _, cb -> directCalls++; cb(null, "solo:4011") },
-                agent = { _, _, cb -> agentCalls++; cb(null, "agent:silent") })
-            check(directCalls == 1 && agentCalls == 2 && delays.size == 1 &&
-                delays[0] in 400L..600L && r.third == "solo:4011") {
-                "自检失败：4011 回落 agent-v3 仍只一次，且重试共享请求级预算"
+                agent = { _, _, cb -> agentCalls++; cb(null, "agent:silent") },
+                v5 = { _, _, cb -> v5Calls++; cb(null, "agent:4011") })
+            check(v5Calls == 1 && agentCalls == 2 && directCalls == 0 && delays.size == 1 &&
+                delays[0] in 400L..600L && r.third == "agent:silent") {
+                "自检失败：V5 4011 回落 V3 且重试共享请求级预算（v5=$v5Calls v3=$agentCalls d=$directCalls err=${r.third}）"
             }
         }
         check(
@@ -2410,21 +2385,19 @@ object TraeUpstream {
         // session_id 每请求一次，跨候选/回落/重试保持；客户端显式 session_id 优先
         run {
             val seen = ArrayList<String>()
-            var directCalls = 0
-            val r = route("retry-session", wait = { false },
-                direct = { _, attempt, _, _, cb ->
-                    seen.add(attempt.sessionId); directCalls++
-                    cb(null, if (directCalls == 1) "solo:4001" else "solo:4011")
-                },
+            var v5Calls = 0
+            var v3Calls = 0
+            val r = route("retry-session-cn", region = TraeRegion.CN, wait = { false },
+                direct = { _, _, _, _, cb -> cb(null, "solo:4011") },
+                v5 = { attempt, _, cb -> seen.add(attempt.sessionId); v5Calls++; cb(null, "agent:4011") },
                 agent = { attempt, out, cb ->
-                    seen.add(attempt.sessionId)
+                    seen.add(attempt.sessionId); v3Calls++
                     out(choice); out(done); cb(usage, null)
                 })
-            check(r.third == null && seen.size == 3 && seen.all { it == seen[0] } && seen[0].isNotBlank()) {
-                "自检失败：session_id 必须跨候选/回落/重试保持同一值"
+            check(r.third == null && v5Calls == 1 && v3Calls == 1 && seen.size == 2 &&
+                seen.all { it == seen[0] } && seen[0].isNotBlank()) {
+                "自检失败：session_id 必须跨 V5/V3 回落保持同一值"
             }
-            // 假 uid 回落成功会留下 1h 优先标记，不清会让同进程第二次 onCreate 自检从 runAgent 起手触发上面的断言崩溃。
-            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, "retry-session")
             var clientSession = ""
             route("retry-session-explicit",
                 request = JSONObject(base.toString()).put("session_id", "client-session-1"),
@@ -2551,9 +2524,12 @@ object TraeUpstream {
         err == "solo:4001" || err == "solo:4023"
 
     internal fun soloErrorCode(err: String?): String = when (err) {
-        "solo:1005" -> "model_plan_required"
-        "solo:4011", "solo:3004", "solo:4017" -> "rate_limit"
-        "solo:4008" -> "quota_exceeded"
+        "solo:1005", "agent:1005" -> "model_plan_required"
+        "solo:4011", "solo:3004", "solo:4017", "agent:4011" -> "rate_limit"
+        "solo:4008", "agent:4008" -> "quota_exceeded"
+        "agent:access_rejected", "agent:4001", "agent:image_remote", "agent:image_invalid",
+        "agent:image_too_large", "agent:image_too_many" -> "invalid_request"
+        "agent:content_security" -> "content_filter"
         else -> "upstream_error"
     }
 
@@ -2566,20 +2542,30 @@ object TraeUpstream {
         "solo:4008" -> "当前账号 SOLO 额度已用完（4008）"
         "solo:4001", "solo:4023" -> "模型与当前直连通道不匹配（${err.removePrefix("solo:")}）"
         "solo:silent" -> "直连通道首事件超时（静默），请稍后重试"
-        "agent:silent" -> "agent-v3 首事件超时（静默），请稍后重试"
-        "agent:stalled" -> "agent-v3 长时间未返回有效内容，请稍后重试"
-        "agent:empty" -> "agent-v3 任务未返回有效内容"
-        "agent:unfinished" -> "agent-v3 任务未完成且未返回有效内容"
-        "agent:ineligible" -> "当前请求不适用 agent-v3 通道"
+        "agent:4011" -> "Agent 通道请求被限流（4011），同号重试后仍被拒，请稍后重试"
+        "agent:access_rejected" -> "上游风控拒绝当前请求（access_rejected），未触发换号或冷却，请稍后或调整输入后重试"
+        "agent:4008", "agent:1008" -> "当前账号额度已用完（4008），请补充额度或开启自动换号"
+        "agent:1005" -> "当前账号套餐不支持该模型（1005，需会员）"
+        "agent:content_security" -> "输入内容触发上游安全审核，请修改后重试"
+        "agent:image_remote" -> "当前通道不支持 http(s) 远程图片链接，请改为上传图片（base64）后重试"
+        "agent:image_invalid" -> "图片格式不支持（支持 png/jpg/jpeg/webp/gif 的 base64 图片）"
+        "agent:image_too_large" -> "单张图片超过 8MB 上限，请压缩后重试"
+        "agent:image_too_many" -> "单次请求图片数量超过 4 张上限，请减少图片后重试"
+        "agent:image_upload" -> "图片上传到上游失败，请稍后重试"
+        "agent:silent" -> "Agent 通道首事件超时（静默），请稍后重试"
+        "agent:stalled" -> "Agent 通道长时间未返回有效内容，请稍后重试"
+        "agent:empty" -> "Agent 通道未返回有效内容"
+        "agent:unfinished" -> "Agent 通道任务未完成且未返回有效内容"
+        "agent:ineligible" -> "当前请求不适用该 Agent 通道"
         "local_queue_timeout" -> "本地排队等待超时，当前账号请求较多，请稍后重试"
-        "interrupted" -> "直连通道中断"
+        "interrupted" -> "上游流式响应中断"
         else -> when {
             err.startsWith("solo:http:") -> "直连上游返回 HTTP ${err.substringAfterLast(':')}"
             err.startsWith("solo:exception:") -> "直连请求异常（${err.substringAfterLast(':')}）"
-            err.startsWith("agent:http:") -> "agent-v3 上游返回 HTTP ${err.substringAfterLast(':')}"
-            err.startsWith("agent:exception:") -> "agent-v3 请求异常（${err.substringAfterLast(':')}）"
-            err.startsWith("agent:") -> "agent-v3 任务失败（${err.removePrefix("agent:")}）"
-            else -> "直连请求失败：$err"
+            err.startsWith("agent:http:") -> "Agent 通道上游返回 HTTP ${err.substringAfterLast(':')}"
+            err.startsWith("agent:exception:") -> "Agent 通道请求异常（${err.substringAfterLast(':')}）"
+            err.startsWith("agent:") -> "Agent 通道请求失败（${err.removePrefix("agent:")}）"
+            else -> "上游请求失败：$err"
         }
     }
 

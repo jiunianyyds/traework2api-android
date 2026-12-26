@@ -169,6 +169,19 @@ class LocalFakeServer(initialApiKey: String) {
             check(classifyUpstreamError("solo:3004") == UpstreamAction.COOLDOWN) { "自检失败：3004 应冷却换号" }
             check(classifyUpstreamError("solo:4017") == UpstreamAction.COOLDOWN) { "自检失败：4017 应冷却换号" }
             check(classifyUpstreamError("solo:4008") == UpstreamAction.FAIL_FAST) { "自检失败：4008 应快速失败" }
+            check(classifyUpstreamError("agent:4011") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:access_rejected") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:1005") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:image_remote") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:5200000") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:4008") == UpstreamAction.SWITCH_ACCOUNT &&
+                classifyUpstreamError("agent:http:429") == UpstreamAction.COOLDOWN &&
+                classifyUpstreamError("agent:http:503") == UpstreamAction.SWITCH_ACCOUNT &&
+                classifyUpstreamError("agent:exception:SocketTimeoutException") == UpstreamAction.SWITCH_ACCOUNT &&
+                classifyUpstreamError("agent:cancelled") == UpstreamAction.FAIL_FAST &&
+                !retryableUpstreamError("agent:4011") && !retryableUpstreamError("agent:access_rejected")) {
+                "自检失败：Agent 错误分类（4011/U002 不冷却不换号，4008 不标冷却）"
+            }
             check(classifyUpstreamError("cancelled") == UpstreamAction.FAIL_FAST) { "自检失败：取消不应换号" }
             check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
             check(!shouldRejectAllCooling(0, 0)) { "自检失败：无账号不应误走全冷却 429" }
@@ -438,7 +451,30 @@ class LocalFakeServer(initialApiKey: String) {
 
         internal fun classifyUpstreamError(err: String): UpstreamAction {
             // 本地排队超时/取消不是上游账号的问题：换号只会把等待变成白耗另一个账号的额度。
-            if (err == "local_queue_timeout" || err == "cancelled") return UpstreamAction.FAIL_FAST
+            if (err == "local_queue_timeout" || err == "cancelled" || err == "agent:cancelled") return UpstreamAction.FAIL_FAST
+            // Agent（V5/V3）通道专属分类：与 solo:* 旧规则隔离，互不影响。
+            // 注意：无论此处返回什么，Gateway.failoverProvider 第一行仍受「失败后自动换号」开关控制（默认关 → 直接返回，不切号不冷却）。
+            if (err.startsWith("agent:")) {
+                return when (err) {
+                    // 4011 / access_rejected(U001/U002 非 4011) / 参数与内容安全类：换号同样被拒，永不冷却号、不换号。
+                    "agent:4011", "agent:access_rejected", "agent:1005", "agent:1001", "agent:4001", "agent:4023",
+                    "agent:4026", "agent:content_security", "agent:image_remote", "agent:image_invalid",
+                    "agent:image_too_large", "agent:image_too_many", "agent:silent", "agent:stalled",
+                    "agent:empty", "agent:unfinished", "agent:tool_loop" -> UpstreamAction.FAIL_FAST
+                    // 额度耗尽：允许在开启自动换号时切到别的号（不标 10 分钟冷却，避免 4008 冷却冻结）。
+                    "agent:4008", "agent:1008" -> UpstreamAction.SWITCH_ACCOUNT
+                    else -> {
+                        if (err.startsWith("agent:exception:")) return UpstreamAction.SWITCH_ACCOUNT
+                        val code = err.substringAfterLast(':').trim().toIntOrNull() ?: return UpstreamAction.FAIL_FAST
+                        when (code) {
+                            401, 403 -> UpstreamAction.SWITCH_ACCOUNT
+                            429, 3004, 4017 -> UpstreamAction.COOLDOWN
+                            in 500..599 -> UpstreamAction.SWITCH_ACCOUNT
+                            else -> UpstreamAction.FAIL_FAST
+                        }
+                    }
+                }
+            }
             val code = err.substringAfterLast(':').trim().toIntOrNull()
                 ?: return UpstreamAction.SWITCH_ACCOUNT
             return when (code) {
