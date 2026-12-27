@@ -170,6 +170,9 @@ class LocalFakeServer(initialApiKey: String) {
             check(classifyUpstreamError("solo:4017") == UpstreamAction.COOLDOWN) { "自检失败：4017 应冷却换号" }
             check(classifyUpstreamError("solo:4008") == UpstreamAction.FAIL_FAST) { "自检失败：4008 应快速失败" }
             check(classifyUpstreamError("agent:4011") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:4011_denied") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:context_too_long") == UpstreamAction.FAIL_FAST &&
+                classifyUpstreamError("agent:compaction_required") == UpstreamAction.FAIL_FAST &&
                 classifyUpstreamError("agent:access_rejected") == UpstreamAction.FAIL_FAST &&
                 classifyUpstreamError("agent:1005") == UpstreamAction.FAIL_FAST &&
                 classifyUpstreamError("agent:image_remote") == UpstreamAction.FAIL_FAST &&
@@ -457,7 +460,8 @@ class LocalFakeServer(initialApiKey: String) {
             if (err.startsWith("agent:")) {
                 return when (err) {
                     // 4011 / access_rejected(U001/U002 非 4011) / 参数与内容安全类：换号同样被拒，永不冷却号、不换号。
-                    "agent:4011", "agent:access_rejected", "agent:1005", "agent:1001", "agent:4001", "agent:4023",
+                    "agent:4011", "agent:4011_denied", "agent:access_rejected", "agent:context_too_long",
+                    "agent:compaction_required", "agent:1005", "agent:1001", "agent:4001", "agent:4023",
                     "agent:4026", "agent:content_security", "agent:image_remote", "agent:image_invalid",
                     "agent:image_too_large", "agent:image_too_many", "agent:silent", "agent:stalled",
                     "agent:empty", "agent:unfinished", "agent:tool_loop" -> UpstreamAction.FAIL_FAST

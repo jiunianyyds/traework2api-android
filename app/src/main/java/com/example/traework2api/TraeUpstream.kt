@@ -1,5 +1,6 @@
 package com.example.traework2api
 
+import okhttp3.Headers
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -72,6 +73,10 @@ internal class Attempt(val sessionId: String) {
     @Volatile
     var firstEvent: Boolean = false
         private set
+
+    /** 非 2xx 时抓取的白名单诊断头（x-tt-logid / x-tt-trace-id / x-dsa-origin-status），只进失败日志。 */
+    @Volatile
+    var diag: String = ""
 
     fun onFirstEvent() { firstEvent = true }
 }
@@ -1515,6 +1520,32 @@ object TraeUpstream {
                 .none { it in http4011 || it in sse4011 }) {
                 "自检失败：4011 日志白名单不应包含凭证、prompt 或设备私密材料"
             }
+            val diagHeadersObj = Headers.headersOf(
+                "x-tt-logid", "log-123",
+                "x-tt-trace-id", "trace\tforged",
+                "x-dsa-origin-status", "403",
+                "authorization", "Bearer secret-token",
+            )
+            val diagText = diagHeaders(diagHeadersObj)
+            check(diagText == "x-tt-logid=log-123;x-tt-trace-id=trace forged;x-dsa-origin-status=403" &&
+                !diagText.contains("secret") && !diagText.contains("\n")) {
+                "自检失败：诊断头白名单/清洗不符：$diagText"
+            }
+            val diagLog = failureLogFields(
+                TraeRegion.CN, "u1", "m1", 1, "agent:http:403", false, null, 25, diag = diagText,
+            )
+            check(diagLog.endsWith(" diag=$diagText") && !diagLog.contains("token=")) {
+                "自检失败：失败日志应追加白名单诊断头：$diagLog"
+            }
+            check(soloErrorCode("agent:4011_denied") == "access_denied" &&
+                soloErrorMessage("agent:4011_denied").contains("拒绝") &&
+                soloErrorCode("agent:context_too_long") == "context_length_exceeded" &&
+                soloErrorCode("agent:4026") == "context_length_exceeded" &&
+                soloErrorCode("agent:compaction_required") == "context_length_exceeded" &&
+                soloErrorMessage("agent:context_too_long").contains("对话过长") &&
+                soloErrorMessage("agent:4026").contains("对话过长")) {
+                "自检失败：4011 拒绝与长上下文错误映射不符"
+            }
             check(isWrongFunctionError("solo:4001") && isWrongFunctionError("solo:4023")) {
                 "自检失败：4001/4023 应视为 function 不匹配"
             }
@@ -1867,10 +1898,11 @@ object TraeUpstream {
                 prefix: String,
                 noResult: String,
                 call: (Attempt, (JSONObject?, String?) -> Unit) -> Unit,
-            ): Pair<JSONObject?, String?> {
+            ): Triple<JSONObject?, String?, String> {
                 var silentRetries = 0
+                var lastDiag = ""
                 while (true) {
-                    if (!budget.tryConsume()) return null to (budget.lastError ?: noResult)
+                    if (!budget.tryConsume()) return Triple(null, budget.lastError ?: noResult, lastDiag)
                     val attempt = Attempt(sessionId)
                     var attemptUsage: JSONObject? = null
                     var attemptErr: String? = null
@@ -1881,8 +1913,9 @@ object TraeUpstream {
                         settled = true
                         attemptErr = "$prefix:exception:${e.javaClass.simpleName}"
                     }
-                    if (cancel?.isCancelled == true) return attemptUsage to "cancelled"
-                    if (settled && attemptErr == null) return attemptUsage to null
+                    lastDiag = attempt.diag
+                    if (cancel?.isCancelled == true) return Triple(attemptUsage, "cancelled", lastDiag)
+                    if (settled && attemptErr == null) return Triple(attemptUsage, null, lastDiag)
                     val failure = attemptErr ?: noResult
                     budget.recordFailure(failure)
                     val isSilent = failure == "agent:silent" || failure == "solo:silent"
@@ -1893,10 +1926,10 @@ object TraeUpstream {
                         if (!quiet) {
                             android.util.Log.w(TAG, "传输退避 ${delayMs}ms（已重试 ${budget.transportRetries} 次，剩余预算 ${budget.remaining}）err=$failure")
                         }
-                        if (waitCancellable(delayMs) || cancel?.isCancelled == true) return attemptUsage to "cancelled"
+                        if (waitCancellable(delayMs) || cancel?.isCancelled == true) return Triple(attemptUsage, "cancelled", lastDiag)
                         continue
                     }
-                    return attemptUsage to failure
+                    return Triple(attemptUsage, failure, lastDiag)
                 }
             }
 
@@ -1904,7 +1937,7 @@ object TraeUpstream {
             fun runAgentTransport(
                 label: String,
                 transport: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
-            ): Pair<JSONObject?, String?> {
+            ): Triple<JSONObject?, String?, String> {
                 val start = System.nanoTime()
                 var firstByteMs: Long? = null
                 val guarded: (String) -> Unit = guarded@{ frame ->
@@ -1913,15 +1946,15 @@ object TraeUpstream {
                     if (frame.contains("\"choices\"")) emitted = true
                     out(frame)
                 }
-                val (u, e) = runWithRetry("agent", "agent:no_result") { attempt, result ->
+                val (u, e, diag) = runWithRetry("agent", "agent:no_result") { attempt, result ->
                     transport(attempt, guarded, result)
                 }
                 if (e != null && !quiet) {
                     val fields = failureLogFields(region, uid, prepared.optString("config_name"), budget.transportRetries + 1,
-                        e, emitted, firstByteMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start))
+                        e, emitted, firstByteMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start), diag = diag)
                     android.util.Log.w(TAG, "$label 失败 $fields")
                 }
-                return u to e
+                return Triple(u, e, diag)
             }
 
             fun finishEmittedFailure(failErr: String): Boolean {
@@ -1933,7 +1966,7 @@ object TraeUpstream {
             }
 
             if (cnPersonal) {
-                val (v5Usage, v5Err) = runAgentTransport("agent-v5", v5)
+                val (v5Usage, v5Err, _) = runAgentTransport("agent-v5", v5)
                 if (cancel?.isCancelled == true || v5Err == "cancelled") { onResult(null, "cancelled"); return }
                 if (v5Err == null) { onResult(v5Usage, null); return }
                 if (finishEmittedFailure(v5Err)) return
@@ -1944,7 +1977,7 @@ object TraeUpstream {
                 val v5Failure = v5Err ?: budget.lastError ?: "agent:empty"
                 if (v3Eligible && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
                     if (!quiet) android.util.Log.w(TAG, "agent-v5 预输出失败 err=$v5Failure，回退 agent-v3(Helios) 一次")
-                    val (v3Usage, v3Err) = runAgentTransport("agent-v3", agent)
+                    val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
                     if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
                     if (v3Err == null) { onResult(v3Usage, null); return }
                     if (finishEmittedFailure(v3Err)) return
@@ -1978,7 +2011,7 @@ object TraeUpstream {
                         if (s.contains("\"choices\"")) emitted = true
                         out(s)
                     }
-                    val (attemptUsage, attemptErr) = runWithRetry("solo", "solo:exception:no_result") { attempt, result ->
+                    val (attemptUsage, attemptErr, attemptDiag) = runWithRetry("solo", "solo:exception:no_result") { attempt, result ->
                         try {
                             direct(fn, attempt, guarded, endAttemptQueue, result)
                         } finally {
@@ -1994,7 +2027,7 @@ object TraeUpstream {
                     err = failure
                     val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStart)
                     val failureFields = failureLogFields(
-                        region, uid, model, idx + 1, failure, emitted, firstByteMs, totalMs,
+                        region, uid, model, idx + 1, failure, emitted, firstByteMs, totalMs, diag = attemptDiag,
                     )
                     if (!quiet) android.util.Log.w(TAG, "直连失败 $failureFields")
                     if (emitted) {
@@ -2082,7 +2115,7 @@ object TraeUpstream {
         }
 
         // 2. V5 预输出失败回退 V3+Helios 一次且绝不回旧直连（非传输退避类错误）
-        for (code in listOf("agent:4011", "agent:empty", "agent:5100010", "agent:http:500")) {
+        for (code in listOf("agent:4011", "agent:4011_denied", "agent:empty", "agent:5100010", "agent:http:500")) {
             var v5C = 0; var v3C = 0; var dC = 0
             val r = route("v5-fb-$code",
                 direct = { _, _, _, _, cb -> dC++; cb(null, null) },
@@ -2103,6 +2136,9 @@ object TraeUpstream {
                 v5 = { _, _, cb -> v5C++; cb(null, "agent:4011") })
             check(v5C == 1 && v3C == 1 && dC == 0 && r.err == "agent:4011" && errCount(r.frames) == 1 && doneCount(r.frames) == 1 &&
                 LocalFakeServer.classifyUpstreamError("agent:4011") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
+                LocalFakeServer.classifyUpstreamError("agent:4011_denied") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
+                LocalFakeServer.classifyUpstreamError("agent:context_too_long") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
+                LocalFakeServer.classifyUpstreamError("agent:compaction_required") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
                 LocalFakeServer.classifyUpstreamError("agent:access_rejected") == LocalFakeServer.Companion.UpstreamAction.FAIL_FAST &&
                 LocalFakeServer.classifyUpstreamError("agent:4008") == LocalFakeServer.Companion.UpstreamAction.SWITCH_ACCOUNT &&
                 soloErrorCode("agent:4011") == "rate_limit" && soloErrorMessage("agent:access_rejected").contains("风控")) {
@@ -2111,7 +2147,7 @@ object TraeUpstream {
         }
 
         // 4. access_rejected（U001/U002 非 4011）与额度 4008 不在 V5→V3 回退名单：快速终止、不乱切通道
-        for (code in listOf("agent:access_rejected", "agent:4008", "agent:1005", "agent:content_security", "agent:image_remote")) {
+        for (code in listOf("agent:access_rejected", "agent:context_too_long", "agent:4026", "agent:compaction_required", "agent:4008", "agent:1005", "agent:content_security", "agent:image_remote")) {
             var v3C = 0; var dC = 0; var v5C = 0
             val r = route("v5-nofb-$code",
                 direct = { _, _, _, _, cb -> dC++; cb(null, null) },
@@ -2526,6 +2562,8 @@ object TraeUpstream {
     internal fun soloErrorCode(err: String?): String = when (err) {
         "solo:1005", "agent:1005" -> "model_plan_required"
         "solo:4011", "solo:3004", "solo:4017", "agent:4011" -> "rate_limit"
+        "agent:4011_denied" -> "access_denied"
+        "agent:context_too_long", "agent:4026", "agent:compaction_required" -> "context_length_exceeded"
         "solo:4008", "agent:4008" -> "quota_exceeded"
         "agent:access_rejected", "agent:4001", "agent:image_remote", "agent:image_invalid",
         "agent:image_too_large", "agent:image_too_many" -> "invalid_request"
@@ -2543,6 +2581,8 @@ object TraeUpstream {
         "solo:4001", "solo:4023" -> "模型与当前直连通道不匹配（${err.removePrefix("solo:")}）"
         "solo:silent" -> "直连通道首事件超时（静默），请稍后重试"
         "agent:4011" -> "Agent 通道请求被限流（4011），同号重试后仍被拒，请稍后重试"
+        "agent:4011_denied" -> "上游拒绝当前账号访问该通道（4011/U002），未触发冷却或换号，请稍后重试或切换账号"
+        "agent:context_too_long", "agent:4026", "agent:compaction_required" -> "对话过长，已超过上游上下文限制，请新开会话或缩短内容后重试"
         "agent:access_rejected" -> "上游风控拒绝当前请求（access_rejected），未触发换号或冷却，请稍后或调整输入后重试"
         "agent:4008", "agent:1008" -> "当前账号额度已用完（4008），请补充额度或开启自动换号"
         "agent:1005" -> "当前账号套餐不支持该模型（1005，需会员）"
@@ -2569,6 +2609,19 @@ object TraeUpstream {
         }
     }
 
+    /** 只摘取白名单诊断头，去换行/制表符并截断 160 字符，避免把凭证或响应正文带进日志。 */
+    internal fun diagHeaders(headers: Headers): String {
+        val sb = StringBuilder()
+        for (name in listOf("x-tt-logid", "x-tt-trace-id", "x-dsa-origin-status")) {
+            val raw = headers[name].orEmpty()
+            val v = raw.map { if (it == '\r' || it == '\n' || it == '\t') ' ' else it }.joinToString("").trim()
+            if (v.isEmpty()) continue
+            if (sb.isNotEmpty()) sb.append(';')
+            sb.append(name).append('=').append(v)
+        }
+        return if (sb.length <= 160) sb.toString() else sb.substring(0, 160)
+    }
+
     /** 失败/重试共用白名单字段；err 只由本地产出，响应正文、prompt 与凭证不进入日志。 */
     internal fun failureLogFields(
         region: TraeRegion,
@@ -2579,6 +2632,7 @@ object TraeUpstream {
         choicesEmitted: Boolean,
         firstByteMs: Long?,
         totalMs: Long,
+        diag: String = "",
     ): String {
         val channel = when {
             err.startsWith("solo:http:") -> "HTTP"
@@ -2601,7 +2655,8 @@ object TraeUpstream {
         val cooldown = LocalFakeServer.classifyUpstreamError(err).name
         return "region=${region.name} uid=$uid model=$model attempt=$attempt channel=$channel " +
             "code=$code choices=$choicesEmitted cooldownDecision=$cooldown " +
-            "firstByteMs=${firstByteMs ?: -1L} totalMs=$totalMs"
+            "firstByteMs=${firstByteMs ?: -1L} totalMs=$totalMs" +
+            if (diag.isNotEmpty()) " diag=$diag" else ""
     }
 
     /**
@@ -2644,6 +2699,7 @@ object TraeUpstream {
         try {
             call.execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    attempt.diag = diagHeaders(resp.headers)
                     // 上游风控会把 4011 装进 HTTP 403 的 JSON body：只把内层 code=4011 归一为已有 solo:4011 回落，
                     // 其它 HTTP 错误保持 solo:http:<status>。日志只记数值 code，不落响应原文（白名单约束不变）。
                     val bodyCode = soloHttpBodyCode(runCatching { resp.peekBody(2048L).string() }.getOrDefault(""))

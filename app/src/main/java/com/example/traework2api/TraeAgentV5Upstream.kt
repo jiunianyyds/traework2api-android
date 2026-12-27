@@ -57,7 +57,12 @@ internal object TraeAgentV5Upstream {
     private const val MAX_SESSIONS = 48
     private const val MAX_HISTORY_ITEMS = 40
     private const val MAX_HISTORY_CHARS = 120_000
-    private const val MAX_TRANSCRIPT_CHARS = 60_000
+    internal const val INPUT_TOKEN_BUDGET = 150_000
+    internal const val EMERGENCY_INPUT_TOKEN_BUDGET = 100_000
+    private const val PROMPT_RESERVE_TOKENS = 512
+    private const val MIN_FRESH_PROMPT_TOKENS = 256
+    private const val OMITTED_NOTE = "[Earlier messages were omitted to fit the context window.]\n"
+    private const val CUT_START_NOTE = "[The start of this message was omitted to fit the context window.]\n"
     private const val MAX_AUTO_ROUNDS = 6
     private const val MAX_IMAGE_COUNT = 4
     private const val MAX_IMAGE_BYTES = 8L * 1024L * 1024L
@@ -201,7 +206,7 @@ internal object TraeAgentV5Upstream {
             }
             return acc
         }
-        if (acc is String && delta is String) return acc + delta
+        if (acc is String && delta is String) return if (delta.startsWith(acc)) delta else acc + delta
         return copyVal(delta)
     }
 
@@ -452,9 +457,98 @@ internal object TraeAgentV5Upstream {
             }
         }
         sb.append('\n')
-        val s = sb.toString()
-        // ponytail: 内联对话记录超 6 万字符时保留最近尾部（fresh 必带最新问题兜底），上限防爆手机内存与请求体。
-        return if (s.length <= MAX_TRANSCRIPT_CHARS) s else s.takeLast(MAX_TRANSCRIPT_CHARS)
+        return sb.toString()
+    }
+
+    /** 保守 token 估算：中文等 CJK 字符按 1 字 ≈ 1 token，其余字符按 4 字符 ≈ 1 token。 */
+    internal fun estimateTokens(text: String): Int {
+        if (text.isEmpty()) return 0
+        var cost = 0.0
+        for (ch in text) cost += if (isCjkChar(ch.code)) 1.0 else 0.25
+        return kotlin.math.ceil(cost).toInt()
+    }
+
+    private fun isCjkChar(code: Int): Boolean =
+        (code in 0x2E80..0x9FFF) || (code in 0xF900..0xFAFF) ||
+            (code in 0xFE30..0xFE4F) || (code in 0xFF00..0xFFEF)
+
+    private fun tailByTokens(text: String, budgetTokens: Int): String {
+        if (budgetTokens <= 0) return ""
+        var at = text.length
+        var left = budgetTokens.toDouble()
+        while (at > 0) {
+            val cost = if (isCjkChar(text[at - 1].code)) 1.0 else 0.25
+            if (left - cost < 0.0) break
+            left -= cost
+            at--
+        }
+        if (at > 0 && at < text.length && Character.isLowSurrogate(text[at])) at++
+        return text.substring(at)
+    }
+
+    /**
+     * 把内联对话记录裁进 token 预算：先按完整对话轮次从最旧开始丢，保留最新轮；
+     * 只剩一轮仍超预算时保留尾部并明确告知模型前文被省略，绝不从半句中间偷偷硬切。
+     */
+    internal fun fitTranscript(messages: JSONArray, budgetTokens: Int): String {
+        val all = buildTranscript(messages)
+        if (estimateTokens(all) <= budgetTokens) return all
+        val groups = ArrayList<JSONArray>()
+        var cur = JSONArray()
+        for (i in 0 until messages.length()) {
+            val m = messages.optJSONObject(i) ?: continue
+            val role = m.optString("role")
+            if (role == "system" || role == "developer") continue
+            if (role == "user" && cur.length() > 0) { groups.add(cur); cur = JSONArray() }
+            cur.put(m)
+        }
+        if (cur.length() > 0) groups.add(cur)
+        if (groups.isEmpty()) return tailWithCutNote(all, budgetTokens)
+
+        fun render(from: Int): String {
+            val arr = JSONArray()
+            for (gi in from until groups.size) {
+                val g = groups[gi]
+                for (j in 0 until g.length()) arr.put(g.optJSONObject(j))
+            }
+            val body = buildTranscript(arr)
+            return if (from > 0) OMITTED_NOTE + body else body
+        }
+
+        var start = 0
+        var out = render(0)
+        while (start < groups.size - 1 && estimateTokens(out) > budgetTokens) {
+            start++
+            out = render(start)
+        }
+        return if (estimateTokens(out) <= budgetTokens) out else tailWithCutNote(out, budgetTokens)
+    }
+
+    private fun tailWithCutNote(text: String, budgetTokens: Int): String {
+        val room = budgetTokens - estimateTokens(CUT_START_NOTE)
+        if (room <= 0) return ""
+        return CUT_START_NOTE + tailByTokens(text, room)
+    }
+
+    /** 组装 V5 fresh 提示词；固定部分（系统规则、工具定义、工具指令）本身超预算时返回 null 预判失败。 */
+    internal fun buildFreshPrompt(
+        messages: JSONArray,
+        lastUserText: String,
+        sysText: String,
+        caps: JSONObject?,
+        toolRule: String,
+        suffix: String,
+        inputBudget: Int,
+    ): String? {
+        val fixed = estimateTokens(sysText) + estimateTokens(caps?.toString().orEmpty()) +
+            estimateTokens(toolRule) + estimateTokens(suffix) + PROMPT_RESERVE_TOKENS
+        val available = inputBudget - fixed
+        if (available < MIN_FRESH_PROMPT_TOKENS) return null
+        val lastCost = estimateTokens(lastUserText)
+        val appendAsk = if (lastUserText.isNotEmpty() && lastCost <= available / 3) lastUserText else ""
+        val transcriptBudget = (available - estimateTokens(appendAsk)).coerceAtLeast(MIN_FRESH_PROMPT_TOKENS)
+        val transcript = fitTranscript(messages, transcriptBudget)
+        return transcript + appendAsk + toolRule + suffix
     }
 
     internal data class PlanSnap(val lastMsgCount: Int, val lastChainHash: String, val pendingIds: Set<String>)
@@ -1018,11 +1112,12 @@ internal object TraeAgentV5Upstream {
     private fun errorCodeOf(o: JSONObject): String {
         val code = TraeAgentV3Upstream.classifyHttpError(200, o.toString())
         val msg = o.optString("message", o.optJSONObject("error")?.optString("message", "") ?: "")
-        if (code == "agent:5200000" || msg.contains("context is busy", true)) return "agent:5200000"
-        if (code == "agent:5100010" || msg.contains("context is unavailable", true)) return "agent:5100010"
-        if (code == "agent:5100013" || msg.contains("context scope", true)) return "agent:5100013"
+        if (msg.contains("context is busy", true)) return "agent:5200000"
+        if (msg.contains("context is unavailable", true)) return "agent:5100010"
+        if (msg.contains("context scope", true)) return "agent:5100013"
         if (msg.contains("missing_history", true) || o.optString("event", "") == "missing_history") return "agent:missing_history"
         if (msg.contains("compaction_required", true)) return "agent:compaction_required"
+        if (msg.contains("U001", true) || msg.contains("context_length_exceeded", true)) return "agent:context_too_long"
         return code
     }
 
@@ -1242,6 +1337,7 @@ internal object TraeAgentV5Upstream {
                 val http = resp.code
                 if (!resp.isSuccessful) {
                     firstWd.disarm()
+                    attempt?.diag = TraeUpstream.diagHeaders(resp.headers)
                     val raw = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
                     val code = TraeAgentV3Upstream.classifyHttpError(http, raw)
                     val recovery = runCatching { JSONObject(raw).optString("recovery_action", "") }.getOrDefault("")
@@ -1362,14 +1458,18 @@ internal object TraeAgentV5Upstream {
 
     internal fun isContextRebuildErr(err: String?, recovery: String): Boolean =
         recovery == "rebuild_context" || err in setOf(
-            "agent:5100010", "agent:5100013", "agent:5100012", "agent:4026", "agent:compaction_required", "agent:missing_history",
+            "agent:5100010", "agent:5100013", "agent:5100012", "agent:4026", "agent:compaction_required",
+            "agent:missing_history", "agent:context_too_long",
         )
+
+    internal fun isContextTooLongErr(err: String?): Boolean =
+        err in setOf("agent:context_too_long", "agent:4026", "agent:compaction_required")
 
     /** 是否允许在 V5 预输出失败后回退到 V3+Helios（同号、单次、绝不回 llm_utils_chat）。 */
     internal fun shouldFallbackV5ToV3(err: String?): Boolean {
         if (err == null || err == "cancelled") return false
         return err in setOf(
-            "agent:4011", "agent:silent", "agent:stalled", "agent:interrupted", "interrupted",
+            "agent:4011", "agent:4011_denied", "agent:silent", "agent:stalled", "agent:interrupted", "interrupted",
             "agent:empty", "agent:unfinished", "agent:http:502", "agent:http:503", "agent:http:504",
             "agent:http:500", "agent:http:408", "agent:http:409", "agent:5900000", "agent:5900002",
             "agent:5200000", "agent:5100010", "agent:5100013", "agent:tool_loop",
@@ -1491,7 +1591,7 @@ internal object TraeAgentV5Upstream {
         var emittedReasoning = 0L
         var emittedChoices = false
         val totalUsage = JSONObject()
-        val transcript = buildTranscript(messages)
+        var contextBudget = INPUT_TOKEN_BUDGET
         val lastUserText = run {
             var t = ""
             for (i in 0 until messages.length()) {
@@ -1543,10 +1643,17 @@ internal object TraeAgentV5Upstream {
                     if (err != null) { finishWithError(err); return }
                     pendingImages = ids
                 }
-                val basePrompt = ((transcript + lastUserText).let {
-                    if (pack.caps != null && !it.endsWith(TOOL_RULE_FRESH)) it + TOOL_RULE_FRESH else it
-                } + rebuiltSuffixRule)
-                body = buildV5Fresh(model, basePrompt, pendingImages ?: emptyList(), pack.caps, sysText,
+                val freshPrompt = buildFreshPrompt(
+                    messages = messages,
+                    lastUserText = lastUserText,
+                    sysText = sysText,
+                    caps = pack.caps,
+                    toolRule = if (pack.caps != null) TOOL_RULE_FRESH else "",
+                    suffix = rebuiltSuffixRule,
+                    inputBudget = contextBudget,
+                )
+                if (freshPrompt == null) { finishWithError("agent:context_too_long"); return }
+                body = buildV5Fresh(model, freshPrompt, pendingImages ?: emptyList(), pack.caps, sysText,
                     S.conversationId, roundUm, S.agentRunId)
             } else if (isToolMode || pendingToolResults != null) {
                 val trArr = pendingToolResults ?: run {
@@ -1627,6 +1734,7 @@ internal object TraeAgentV5Upstream {
                     isContextRebuildErr(e, gen.recovery) -> {
                         if (rebuilds < 1 && emittedText == 0L) {
                             rebuilds++
+                            if (isContextTooLongErr(e)) contextBudget = EMERGENCY_INPUT_TOKEN_BUDGET
                             S.resetContext()
                             freshTranscript = true
                             pendingImages = null
@@ -1634,6 +1742,7 @@ internal object TraeAgentV5Upstream {
                             continue
                         } else { finishWithError(e); return }
                     }
+                    e == "agent:4011_denied" -> { finishWithError(e); return }
                     e == "agent:4011" -> {
                         if (!retried4011 && emittedText == 0L) {
                             // 4011 同号重试最多 1 次：换全新会话 ID 并短退避 1–3s（不冷却号、不换号、不刷 token）。
@@ -1833,6 +1942,16 @@ internal object TraeAgentV5Upstream {
         }
         val nullMerge = mergeV5Json(JSONObject.NULL, "abc")
         check(nullMerge == "abc") { "自检失败：JSONObject.NULL 合并不能变成 nullabc" }
+        val nested = JSONObject().put("params", JSONObject().put("command", "echo "))
+        mergeV5Json(nested, JSONObject().put("params", JSONObject().put("command", "hello")))
+        check(nested.getJSONObject("params").getString("command") == "echo hello") { "自检失败：V5 嵌套累计字符串分片合并" }
+        mergeV5Json(nested, JSONObject().put("params", JSONObject().put("command", "echo hello world")))
+        check(nested.getJSONObject("params").getString("command") == "echo hello world") { "自检失败：V5 累计字符串分片不得重复拼接" }
+        val cCum = V5Call("cCum", 0).apply {
+            feedFrag("{\"toolName\":\"run\",\"params\":{\"command\":\"echo \"}}")
+            feedFrag("{\"toolName\":\"run\",\"params\":{\"command\":\"echo hi\"}}")
+        }
+        check(cCum.finish().getJSONObject("params").getString("command") == "echo hi") { "自检失败：V5 完整累计 JSON 分片合并" }
 
         val cRaw = V5Call("c1", 0).apply {
             feedFrag("{\"toolName\":\"mcp_local_")
@@ -1936,13 +2055,46 @@ internal object TraeAgentV5Upstream {
             tot.getLong("cache_read_input_tokens") == 120L && tot.getLong("total_tokens") == 2999L) { "自检失败：V5 跨轮用量合并 $tot" }
 
         // 9. 错误恢复分类与 4011 优先级、V5→V3 回退白名单
-        check(TraeAgentV3Upstream.classifyHttpError(403, "{\"code\":4011,\"message\":\"access_rejected [U002]\"}") == "agent:4011")
+        check(TraeAgentV3Upstream.classifyHttpError(403, "{\"code\":4011,\"message\":\"access_rejected [U002]\"}") == "agent:4011_denied")
+        check(TraeAgentV3Upstream.classifyHttpError(403, "{\"code\":4011,\"message\":\"rate limited\"}") == "agent:4011")
         check(TraeAgentV3Upstream.classifyHttpError(403, "{\"code\":4030,\"message\":\"access_rejected\"}") == "agent:access_rejected")
+        check(TraeAgentV3Upstream.classifyHttpError(400, "{\"code\":400,\"message\":\"access_rejected [U001]\"}") == "agent:context_too_long")
         check(isContextBusyErr("agent:5200000", "") && isContextBusyErr(null, "retry_request"))
-        check(isContextRebuildErr("agent:5100010", "") && isContextRebuildErr("agent:5100013", "") && isContextRebuildErr(null, "rebuild_context"))
-        check(shouldFallbackV5ToV3("agent:4011") && shouldFallbackV5ToV3("agent:silent") && shouldFallbackV5ToV3("agent:http:503"))
+        check(isContextRebuildErr("agent:5100010", "") && isContextRebuildErr("agent:5100013", "") &&
+            isContextRebuildErr("agent:context_too_long", "") && isContextRebuildErr(null, "rebuild_context"))
+        check(isContextTooLongErr("agent:context_too_long") && isContextTooLongErr("agent:4026") && isContextTooLongErr("agent:compaction_required"))
+        check(shouldFallbackV5ToV3("agent:4011") && shouldFallbackV5ToV3("agent:4011_denied") &&
+            shouldFallbackV5ToV3("agent:silent") && shouldFallbackV5ToV3("agent:http:503"))
         check(!shouldFallbackV5ToV3("cancelled") && !shouldFallbackV5ToV3("agent:4008") && !shouldFallbackV5ToV3("agent:access_rejected") &&
-            !shouldFallbackV5ToV3("agent:content_security") && !shouldFallbackV5ToV3("agent:image_remote"))
+            !shouldFallbackV5ToV3("agent:content_security") && !shouldFallbackV5ToV3("agent:image_remote") &&
+            !shouldFallbackV5ToV3("agent:context_too_long") && !shouldFallbackV5ToV3("agent:4026"))
+
+        // 9b. 上下文预算：估算口径、按完整轮次裁剪、单条超长保尾、固定部分超预算预判失败
+        check(estimateTokens("你好") == 2 && estimateTokens("abcd") == 1 && estimateTokens("abc") == 1) {
+            "自检失败：token 估算口径（中文 1 字≈1，其他 4 字符≈1）"
+        }
+        val longMsgs = msgsJson(
+            "system" to "规则",
+            "user" to ("最早标记" + "旧".repeat(1000)),
+            "assistant" to "旧回答",
+            "user" to "最新问题",
+        )
+        val fitted = fitTranscript(longMsgs, 80)
+        check(fitted.contains(OMITTED_NOTE) && fitted.contains("最新问题") && !fitted.contains("最早标记")) {
+            "自检失败：超预算历史应按完整轮次从最旧开始省略"
+        }
+        val hugeSingle = msgsJson("user" to ("头部标记" + "中".repeat(300) + "尾部标记"))
+        val tailOnly = fitTranscript(hugeSingle, 60)
+        check(tailOnly.contains(CUT_START_NOTE) && tailOnly.contains("尾部标记") && !tailOnly.contains("头部标记") &&
+            estimateTokens(tailOnly) <= 60) { "自检失败：单条超长消息应保留尾部并带省略提示" }
+        val freshFull = buildFreshPrompt(longMsgs, "最新问题", "系统提示", null, TOOL_RULE_FRESH, "", 1200)
+        check(freshFull != null && freshFull.contains(OMITTED_NOTE) && freshFull.contains("最新问题") &&
+            estimateTokens(freshFull) + estimateTokens("系统提示") + estimateTokens(TOOL_RULE_FRESH) <= 1200) {
+            "自检失败：fresh 提示词必须整体落在 token 预算内"
+        }
+        check(buildFreshPrompt(msgsJson("user" to "你好"), "你好", "超长系统提示".repeat(200), null, "", "", 600) == null) {
+            "自检失败：固定部分超预算应直接判定对话过长"
+        }
 
         // 10. 图片解析边界、CRC32 标准测试向量、拒绝远程图
         val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1, 2, 3)

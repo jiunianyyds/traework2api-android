@@ -3,6 +3,15 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.88] - 2026-12-27
+`versionName` 0.4.87 → **0.4.88**、`versionCode` 91 → **92**。
+
+1. **V5 工具参数累计分片合并**（`TraeAgentV5Upstream.kt`）：`mergeV5Json` 的字符串叶子改为累计/重叠判断——新片段以已累积内容开头时直接采用新片段，避免上游把完整参数快照当增量重复发时拼成重复串；其余对象/数组递归合并与跨词碎片行为不变。新增嵌套累计字符串、完整累计 JSON 分片自检断言。
+2. **V5 上下文预算改为 150000 token**（`TraeAgentV5Upstream.kt`）：删除内联记录 60000 字符硬截断，新增 `estimateTokens`（CJK 1 字≈1 token、其他 4 字符≈1 token）、`fitTranscript`（按 user 消息边界从最旧完整轮次省略，单条超长保尾并带省略提示）、`buildFreshPrompt`（计入系统提示、工具定义、工具指令及 512 token 预留；固定部分超预算直接判失败）。遇到 `U001`/`4026`/`compaction_required` 时按 `EMERGENCY_INPUT_TOKEN_BUDGET=100000` 保守预算重建一次，仍失败由 `soloErrorCode` 映射为 `context_length_exceeded` 并返回中文「对话过长」提示；该重建不进入 V5→V3 回退名单。
+3. **4011 与账号×端点拒绝拆分**（`TraeAgentV3Upstream.kt`、`TraeAgentV5Upstream.kt`、`TraeUpstream.kt`、`LocalFakeServer.kt`）：`4011` 且 message 含 `access_rejected`/`U002` 归为 `agent:4011_denied`，V5 不再同号换会话重试（普通 `4011` 保留同号重试一次），网关仍允许单次 V3+Helios 兜底，最终错误映射 `access_denied` 并提示未触发冷却或换号；`U001`/`compaction_required`/`context_length_exceeded` 归为 `agent:context_too_long`，与账号风控 `U002`/`access_rejected` 区分，永不冷却、不换号、不回退 V3。
+4. **失败诊断头白名单**（`TraeUpstream.kt`、`TraeAgentV3Upstream.kt`、`TraeAgentV5Upstream.kt`）：`Attempt` 新增 `diag`，非 2xx 响应时用 `diagHeaders` 摘取 `x-tt-logid`、`x-tt-trace-id`、`x-dsa-origin-status`，去掉换行/制表符并截断 160 字符；`runWithRetry`/`runAgentTransport` 返回诊断串，`failureLogFields` 以 `diag=` 追加失败日志，不记录凭证、prompt 或响应正文。
+5. **验证与产物**：`assembleDebug --offline` 成功；MuMu Android 12 冷启动自检全部通过（含新增合并、token 估算/裁剪、4011 拒绝/长上下文分类、诊断头白名单断言）、`/healthz` 200、`/v1/models` 25 个；`deepseek-v4.1-flash-1214` 非流式返回 `OK`；`doubao-seed-2.2-turbo` 流式 SSE 含 `[DONE]`；65,128/120,128/156,128 汉字长文分别以 67,322/122,322/151,780 prompt tokens 返回「长文收到」（15.2 万 token 未触发 U001，降级分支由自检覆盖）；工具调用返回 `get_weather({"city":"北京"})`，回灌工具结果后多轮总结正常。APK：`out/TraeWork2API-0.4.88-debug.apk`（2037667 字节，SHA-256 `0B311EEADDA65CB3A69E3EB40A24661A5A5BFDD6777836A33C46F7C53B4C7A96`）。本版仅本地提交，未推送 GitHub。
+
 ## [0.4.87] - 2026-12-27
 `versionName` 0.4.86 → **0.4.87**、`versionCode` 90 → **91**。
 

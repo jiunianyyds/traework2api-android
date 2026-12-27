@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.87-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.88-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -73,6 +73,7 @@
 - **选号过滤修复**（0.4.78）：多账号临时选号只使用受支持区域（当前国服）且未冷却的账号，国际服/失效账号不再进入候选或抬高并发上限；逐个候选校验 token，取不到则尝试下一个，减少选错账号导致的上游 403
 - **签到 9074 与结果合并修复**（0.4.79）：一键签到查询状态或 claim 偶发 9074 时等待 2 秒自动重试一次；单账号补签按 uid 合并进当天已有结果，不再覆盖整批 `last_results`；`fetchCheckin` 新增业务码可见，`code=1001` 提示登录失效
 - **过期旧 token 与当前账号卡签到修复**（0.4.80）：续期失败/无 refresh 时只在旧 token 实际未过期才返回，过期返回 null；当前账号卡签到遇 9074 也等待 2 秒重试一次
+- **0.4.88 V5 稳定性补丁**：V5 工具参数分片兼容累计/重叠型字符串（不再重复拼接）；长上下文预算放宽为 150000 token（中文 1 字≈1 token、其他 4 字符≈1 token，按完整轮次从最旧省略，单条超长保尾并给出省略提示），遇到 `U001`/`4026`/`compaction_required` 自动按 100000 token 重建一次，仍失败提示「对话过长」；`4011 + access_rejected [U002]` 独立归类为账号×端点拒绝（V5 不再同号重试，仅保留单次 V3 兜底，不冷却不换号）；非 2xx 失败日志补充 `x-tt-logid`/`x-tt-trace-id`/`x-dsa-origin-status` 白名单诊断头
 - **0.4.87 续期改造**：统一改为到期前 7 天自动续期，移除「一键续期全部账号」与详情页「立即续期此账号」两个手动入口，只保留只读「Token 续期」状态卡；补齐已过期无法续期、无 refresh token、到期未知、失败退避等状态标注，避免 7 天窗口内反复轮换 refresh token
 - **0.4.86 原生 agent-v5 通道**：国内个人号默认改走上游原生 `agent-v5` 加密通道（`/api/agent/v5/generate`），多轮对话在同一上下文增量续接（繁忙或失效自动带历史重建）；预输出失败只单次回退补了 `X-Helios`/`X-Medusa` 头的 `agent-v3`，不再回退已大面积 4011 的旧直连；支持 base64 识图与按需工具搜索（`ToolSearch`/`DeferExecuteTool` 在网关内部闭环，不暴露内部工具名）；取消只断本地连接不调用上游 stop；SG 与企业号仍走原直连
 - **0.4.85 修复**：上游以 HTTP 403 返回内层限流（4011）时自动转备用通道回复，其它非限流 HTTP 错误仍按原状态码提示；修复重复进入界面或切换深浅色时偶发闪退断连；备用通道长时间不出内容时更快重试并限制连续空等；修复 kimi-k3.2-flash 等模型在备用通道排队时被误判为卡死的问题，排队中显示名次提示并继续等待
@@ -127,7 +128,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （当前版本为 **v0.4.87**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （当前版本为 **v0.4.88**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App
    （0.4.65 起只保留国服登录入口，国际服登录按钮已置灰关闭）；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；

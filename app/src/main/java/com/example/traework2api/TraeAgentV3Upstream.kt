@@ -409,7 +409,9 @@ internal object TraeAgentV3Upstream {
 
     /**
      * 把 HTTP 非 2xx 响应体里的上游业务码归类为统一的 `agent:*` 错误码（供 V3 与 V5 共用）。
-     * 注意：4011 的 message 常带 "access_rejected [U002]"，必须优先判 4011（走同号换会话重试），不能误判成永久拒绝。
+     * 4011 的 message 带 "access_rejected [U002]" 属于账号×端点准入拒绝，归为 `agent:4011_denied`
+     * （V5 不刷同号重试，网关仍保留单次 V3 兜底）；普通 4011 仍归 `agent:4011`。
+     * `U001` 是长上下文门槛，归为 `agent:context_too_long`，与账号风控 U002 区分。
      */
     internal fun classifyHttpError(http: Int, raw: String): String {
         val j = runCatching { JSONObject(raw.take(8192)) }.getOrNull()
@@ -419,11 +421,18 @@ internal object TraeAgentV3Upstream {
         val msg = ((j?.optString("message") ?: "") + " " + (nested?.optString("message") ?: "") + " " +
             (nested?.optString("code")?.toString() ?: "") + " " + codeText)
         val codeNum = codeText.toLongOrNull()
-        if (codeNum == 4011L) return "agent:4011"
+        if (codeNum == 4011L) {
+            return if (msg.contains("access_rejected", ignoreCase = true) || msg.contains("U002", ignoreCase = true)) {
+                "agent:4011_denied"
+            } else "agent:4011"
+        }
+        if (msg.contains("U001", ignoreCase = true) || msg.contains("compaction_required", ignoreCase = true) ||
+            msg.contains("context_length_exceeded", ignoreCase = true)) {
+            return "agent:context_too_long"
+        }
         if (codeNum == 4008L || codeNum == 1008L) return "agent:4008"
         if (codeNum == 1005L) return "agent:1005"
-        if (msg.contains("U001", ignoreCase = true) || msg.contains("U002", ignoreCase = true) ||
-            msg.contains("access_rejected", ignoreCase = true)) {
+        if (msg.contains("U002", ignoreCase = true) || msg.contains("access_rejected", ignoreCase = true)) {
             return "agent:access_rejected"
         }
         if (codeNum != null) return "agent:$codeNum"
@@ -461,6 +470,7 @@ internal object TraeAgentV3Upstream {
             try {
                 call.execute().use { response ->
                     if (!response.isSuccessful) {
+                        attempt?.diag = TraeUpstream.diagHeaders(response.headers)
                         val errBody = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
                         settle(null, classifyHttpError(response.code, errBody)); return
                     }
@@ -868,8 +878,10 @@ internal object TraeAgentV3Upstream {
             request.header("X-Request-Id") == "req_request-id" && request.header("X-Trae-Request-Id") == "trae-id" &&
             request.header("X-Helios") == "1:00112233445566778899aabbccddeeff:0011223344556677" &&
             request.header("X-Medusa") == "m0011223344556677" &&
-            classifyHttpError(403, "{\"code\":4011,\"message\":\"access_rejected [U002]\"}") == "agent:4011" &&
+            classifyHttpError(403, "{\"code\":4011,\"message\":\"access_rejected [U002]\"}") == "agent:4011_denied" &&
+            classifyHttpError(403, "{\"code\":4011,\"message\":\"rate limited\"}") == "agent:4011" &&
             classifyHttpError(403, "{\"code\":4030,\"message\":\"access_rejected\"}") == "agent:access_rejected" &&
+            classifyHttpError(400, "{\"code\":400,\"message\":\"access_rejected [U001]\"}") == "agent:context_too_long" &&
             classifyHttpError(403, "{\"code\":4008,\"message\":\"insufficient quota\"}") == "agent:4008" &&
             classifyHttpError(503, "") == "agent:http:503" &&
             request.header("X-Requested-At-Ms") == "1700000000123" && unseal(outbound.sealed.body, outbound.sealed.pin, outbound.sealed.at).let {
