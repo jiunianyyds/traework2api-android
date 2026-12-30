@@ -3,6 +3,16 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.90] - 2026-12-30
+`versionName` 0.4.89 → **0.4.90**、`versionCode` 93 → **94**。
+
+1. **V5 默认 `agent_type` 改为 `solo_agent_remote`**（`TraeAgentV5Upstream.kt`）：2026-12-30 实测 CN 个人号 V5 请求返回 `403 4011/U002` 的根因是旧 `agent_type=solo_agent` 已被上游拒绝，并非账号被拉黑；改为 `solo_agent_remote` 后同账号 `deepseek-v4.1-flash-1214` / `doubao-seed-2.2-turbo` / `kimi-k3.2-flash` 均真实走 V5（响应 id 为哈希格式，不再走 V3 时间戳 id）；自检断言同步更新。
+2. **V5 纯思考空回合自动补问**（`TraeAgentV5Upstream.kt`）：新增 `shouldReaskEmptyTurn` / `emptyTurnReaskPrompt`，同一 `context_id` 内最多自动补问 3 次；带工具时提示按 `ToolSearch` → `DeferExecuteTool` 规则调用，存在被拒裸调时先复用 `retryRule(rejected)`；补问耗尽仍无可见正文/工具调用时一律 `agent:empty` 报错，不再因已吐 reasoning 而 200 空成功（`rawFinish=length` 除外）。
+3. **V5 直调 `mcp_local_<工具名>` 归类修复**（`TraeAgentV5Upstream.kt`）：`classifyCalls` 原先优先按 `execution_target=harness` 当 `DeferExecuteTool` 解包，`doubao-seed-2.2-turbo` 在 remote 下直接发起的 `mcp_local_get_weather({"city":"北京"})`（同样 `target=harness`）被误判为未映射工具；现优先按 `backMap`/`mcp_local_`/`client_` 原名映射为客户端外部工具并回灌，自检新增直调样例断言。
+4. **非流式纯 reasoning 不再返回 200 空成功**（`LocalFakeServer.kt`）：新增 `hasVisibleAnswer`（正文非空或存在工具调用）；非流式聚合后若没有可见输出，即使上游失败前已吐 reasoning（旧逻辑因 `streaming=true` 走 200 聚合），也返回 HTTP 502 JSON 错误。新增自检断言。
+5. **文档与版本**：README / 使用说明同步 0.4.90 版本与说明；使用说明新增 Q40，并更正此前把 V5 `4011_denied` 只归因账号/端点限制的说法（实际为旧 `solo_agent` 已被上游拒绝）；本地知识库同步（`docs/` 被忽略、不入库）。
+6. **验证与产物**：`gradlew.bat clean --offline` 后 `build-apk.ps1` 成功；MuMu Android 12 覆盖安装 0.4.90 冷启动日志 `TraeUpstream: 上游自检全部通过`（含新分类、空回合补问、非流式可见输出断言），无 FATAL；CN 真号实测 `/healthz` 200、`/v1/models` 25 个；三模型非流式 `OK`、流式 `STREAM-OK`（含 `[DONE]`）、工具调用均返回 `get_weather({"city":"北京"})` 且回灌结果后总结「晴，气温 12℃」全部 200 通过；46k 汉字长上下文（请求体 138,139 字节 > V3 112KB 字节上限，prompt 75,849 tokens）返回 `LONG-OK`；空回合补问在修复直调分类前曾真号连续补问 3 次后返回 502（验证耗尽报错路径，非 200 空成功），修复后同场景正常返回工具调用。APK：`out/TraeWork2API-0.4.90-debug.apk`（2047327 字节，SHA-256 `F8C26630D4842EA64C287DD8F3A2625CC53E60FA4B8EDADAB0526F3AF47972F4`）。本版仅本地提交，未推送、未发布。
+
 ## [0.4.89] - 2026-12-30
 `versionName` 0.4.88 → **0.4.89**、`versionCode` 92 → **93**。
 

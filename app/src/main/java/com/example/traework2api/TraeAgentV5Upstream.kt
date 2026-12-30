@@ -29,7 +29,8 @@ import kotlin.concurrent.thread
  * Trae 国内个人版原生 Agent V5（`/api/agent/v5/generate`）上游通道。
  *
  * 2026-12-26 真号实测结论：
- * - 个人非 SaaS 号原生 V5（agent_type=solo_agent）可用，V3 补 Helios 后可作预输出兜底；
+ * - 个人非 SaaS 号原生 V5（agent_type=solo_agent_remote）可用，V3 补 Helios 后可作预输出兜底；
+ *   2026-12-30 实测上游已拒绝 agent_type=solo_agent（403 4011/U002），默认改用 solo_agent_remote；
  * - 旧 `llm_utils_chat`（SOLO 直连）对个人号已持续返回 4011，本通道不回退旧直连；
  * - 工具采用官方 mouth 协议的 deferred 组合（DeferExecuteTool + ToolSearch），
  *   ToolSearch 在网关内部调 `/api/agent/v5/invoke` 闭环，绝不把内部工具名暴露给下游客户端；
@@ -46,7 +47,7 @@ internal object TraeAgentV5Upstream {
 
     private const val IDE_VERSION = "3.4.38"
     private const val IDE_CODE = "20261216"
-    private const val AGENT_TYPE = "solo_agent"
+    private const val AGENT_TYPE = "solo_agent_remote"
     private const val MODE_TYPE = 2
     private const val MCP_SERVER = "local"
     private const val TOOL_PREFIX = "mcp_local_"
@@ -64,6 +65,7 @@ internal object TraeAgentV5Upstream {
     private const val OMITTED_NOTE = "[Earlier messages were omitted to fit the context window.]\n"
     private const val CUT_START_NOTE = "[The start of this message was omitted to fit the context window.]\n"
     private const val MAX_AUTO_ROUNDS = 6
+    private const val MAX_EMPTY_REASKS = 3
     private const val MAX_IMAGE_COUNT = 4
     private const val MAX_IMAGE_BYTES = 8L * 1024L * 1024L
     private const val IMAGE_CACHE_SIZE = 64
@@ -315,7 +317,8 @@ internal object TraeAgentV5Upstream {
                     if (mapped in declared) external.add(ExternalCall(c.id, mapped, argsJ, c.name))
                     else unmapped.add(c)
                 }
-                c.name == DEFER_TOOL || c.target == "harness" -> {
+                c.name == DEFER_TOOL || (c.target == "harness" &&
+                    c.name !in backMap && !c.name.startsWith(TOOL_PREFIX) && !c.name.startsWith("client_")) -> {
                     val tn = a.optString("toolName", "").ifEmpty { a.optString("tool_name", "") }
                     val (mapped, argsJ) = mapToolNameAndArgs(tn, firstPresent(a.opt("params"), a.opt("arguments"), a.opt("args")), backMap)
                     if (mapped in declared) {
@@ -1069,6 +1072,25 @@ internal object TraeAgentV5Upstream {
             "Issue those two tool calls now; do not call a tool by its bare name."
     }
 
+    /** 只思考无正文/工具调用时的同上下文补问提示（不写入客户端消息）。 */
+    internal fun emptyTurnReaskPrompt(hasTools: Boolean): String =
+        if (hasTools) {
+            "Your last turn produced only internal reasoning and no visible answer or tool call. " +
+                "Continue the same task now. If a tool is needed, do not call it by its bare name: " +
+                "first call ToolSearch with {\"tool_names\":[\"mcp_local_<ToolName>\"]}, then call " +
+                "DeferExecuteTool with {\"toolName\":\"mcp_local_<ToolName>\",\"params\":{<arguments>}}. " +
+                "Otherwise answer the user directly. " +
+                "Do not end the turn with only a description of what you intend to do."
+        } else {
+            "Your last turn produced only internal reasoning and no visible answer. " +
+                "Continue and give the final answer to the user's request directly now."
+        }
+
+    /** 纯思考空回合判定：已出现 reasoning、无可见正文/工具调用、且还有补问次数。 */
+    internal fun shouldReaskEmptyTurn(
+        reasoningSeen: Boolean, emittedText: Long, hasCalls: Boolean, rawFinish: String, attempts: Int,
+    ): Boolean = reasoningSeen && emittedText == 0L && !hasCalls && rawFinish != "length" && attempts < MAX_EMPTY_REASKS
+
     // ==================== 流消费（纯读循环 + OkHttp 包装） ====================
 
     internal class RoundData {
@@ -1652,6 +1674,8 @@ internal object TraeAgentV5Upstream {
         // 每次生成 body（首轮 fresh、增量 user/tool 或内部 ToolSearch 结果续接）
         var pendingToolResults: JSONArray? = null
         var pendingImages: List<String>? = null
+        var pendingReaskPrompt: String? = null
+        var emptyReasks = 0
 
         while (true) {
             if (cancel?.isCancelled == true) { settle(null, "cancelled"); return }
@@ -1682,6 +1706,10 @@ internal object TraeAgentV5Upstream {
                 if (freshPrompt == null) { finishWithError("agent:context_too_long"); return }
                 body = buildV5Fresh(model, freshPrompt, pendingImages ?: emptyList(), pack.caps, sysText,
                     S.conversationId, roundUm, S.agentRunId)
+            } else if (pendingReaskPrompt != null) {
+                val prompt = pendingReaskPrompt!!
+                pendingReaskPrompt = null
+                body = buildV5Cont(S.contextId, S.hist, roundUm, S.conversationId, S.agentRunId, prompt = prompt)
             } else if (isToolMode || pendingToolResults != null) {
                 val trArr = pendingToolResults ?: run {
                     val arr = JSONArray()
@@ -1818,6 +1846,17 @@ internal object TraeAgentV5Upstream {
             val rawFinish = r.finishReason.ifEmpty { if (cp.external.isNotEmpty() || cp.cloud.isNotEmpty()) "tool_calls" else "stop" }
             val rejected = r.rejectedTools.toList() + cp.unmapped.mapNotNull { it.name.takeIf { n -> n.isNotBlank() && n != TOOL_SEARCH && n != DEFER_TOOL } }.distinct()
 
+            // 只有思考无正文/工具调用：同 context 自动补问（最多 3 次），避免空回合被当成 200 成功。
+            val hasCalls = cp.external.isNotEmpty() || cp.cloud.isNotEmpty()
+            if (shouldReaskEmptyTurn(emittedReasoning > 0L || r.reasoningChars > 0, emittedText, hasCalls, rawFinish, emptyReasks)) {
+                emptyReasks++
+                val baseReask = emptyTurnReaskPrompt(pack.caps != null)
+                pendingReaskPrompt = if (rejected.isNotEmpty()) retryRule(rejected) + "\n\n" + baseReask else baseReask
+                freshTranscript = false
+                Log.i(TAG, "v5 空回合自动补问 $emptyReasks/$MAX_EMPTY_REASKS uid=${uid.take(8)} model=$model")
+                continue
+            }
+
             if (cp.external.isNotEmpty()) {
                 if (cp.cloud.isNotEmpty()) {
                     // 混合 ToolSearch + 外部工具：先把云端 ToolSearch 结果暂存进 autoResults，客户端结果回来后再合并提交。
@@ -1899,8 +1938,9 @@ internal object TraeAgentV5Upstream {
                     rebuiltSuffixRule = retryRule(rejected)
                     continue
                 }
-                // 完全空回复：未出任何 choices 时外层可回退 V3；已吐 reasoning 则如实正常收尾避免重复拼接。
-                if (!emittedChoices) { finishWithError("agent:empty"); return }
+                // 完全空回复：未出任何 choices 时外层可回退 V3；已吐 reasoning 但补问耗尽后仍无正文/工具，也必须报错，不能 200 空成功。
+                finishWithError("agent:empty")
+                return
             }
 
             storeSession(S)
@@ -2043,12 +2083,16 @@ internal object TraeAgentV5Upstream {
             V5Call("t0", 0).apply { name = "ToolSearch"; target = "cloud"; feedFrag(JSONObject().put("tool_names", JSONArray().put("mcp_local_get_weather")).toString()) },
             V5Call("t1", 1).apply { name = "DeferExecuteTool"; target = "harness"; feedFrag(JSONObject().put("toolName", "mcp_local_get_weather").put("params", JSONObject().put("city", "北京")).toString()) },
             V5Call("t2", 2).apply { name = "run_mcp"; target = "harness"; feedFrag(JSONObject().put("server_name", "local").put("tool_name", "get_weather").put("args", JSONObject().put("city", "北京")).toString()) },
+            // doubao 在 remote 下会直调 mcp_local_<工具名> 且 execution_target=harness；即使上游 history 判拒也要映射成客户端工具调用
+            V5Call("t3", 3).apply { name = "mcp_local_get_weather"; target = "harness"; feedFrag(JSONObject().put("city", "上海").toString()) },
         ), pack.backMap, pack.declared)
-        check(mix.cloud.size == 1 && mix.cloud[0].name == "ToolSearch" && mix.external.size == 2 && mix.unmapped.isEmpty()) {
-            "自检失败：V5 混合工具分类 cloud=${mix.cloud.size} ext=${mix.external.size}"
+        check(mix.cloud.size == 1 && mix.cloud[0].name == "ToolSearch" && mix.external.size == 3 && mix.unmapped.isEmpty()) {
+            "自检失败：V5 混合工具分类 cloud=${mix.cloud.size} ext=${mix.external.size} unmapped=${mix.unmapped.map { it.name }}"
         }
         check(mix.external[0].name == "get_weather" && JSONObject(mix.external[0].arguments).getString("city") == "北京" &&
-            mix.external[1].arguments.contains("北京")) { "自检失败：V5 外部工具参数映射" }
+            mix.external[1].arguments.contains("北京") &&
+            mix.external[2].name == "get_weather" && JSONObject(mix.external[2].arguments).getString("city") == "上海" &&
+            mix.external[2].v5ToolName == "mcp_local_get_weather") { "自检失败：V5 外部工具参数映射 ${mix.external.map { it.name to it.arguments }}" }
         val openAiCallsStr = JSONArray().apply {
             mix.external.forEachIndexed { i, e -> put(JSONObject().put("index", i).put("id", e.upstreamId).put("type", "function").put("function", JSONObject().put("name", e.name).put("arguments", e.arguments))) }
         }.toString()
@@ -2079,7 +2123,7 @@ internal object TraeAgentV5Upstream {
         check(fb.optBoolean("after_compaction") && fb.getJSONObject("run_context").getJSONObject("base_render_context")
             .getJSONArray("raw_rules").getJSONObject(0).getString("content") == "SYS_RULE" &&
             fb.getJSONObject("run_context").getJSONObject("agent").optInt("mode_type") == 2 &&
-            fb.getJSONObject("run_context").getJSONObject("agent").optString("agent_type") == "solo_agent") { "自检失败：V5 fresh body 结构" }
+            fb.getJSONObject("run_context").getJSONObject("agent").optString("agent_type") == "solo_agent_remote") { "自检失败：V5 fresh body 结构" }
         val cb = buildV5Cont("ctx_1", hist, "m_abc", "c".repeat(24), "ar-1", toolResults = JSONArray().put(toolResultEntry("tc1", "DeferExecuteTool", "晴")))
         check(cb.optBoolean("after_compaction") && !cb.has("run_context") && cb.getJSONObject("input").getJSONObject("tool_results")
             .getJSONArray("results").getJSONObject(0).optString("tool_name") == "DeferExecuteTool") { "自检失败：V5 续接 body 结构" }
@@ -2158,6 +2202,15 @@ internal object TraeAgentV5Upstream {
             buildTranscript(mixedHist).contains("[图片]")) { "自检失败：历史远程图不得误拦当前纯文本轮，且 transcript 应含 [图片] 占位" }
 
         check(retryRule(listOf("Bash")).contains("ToolSearch") && retryRule(emptyList()).isEmpty()) { "自检失败：裸调被拒重试规则" }
+        check(shouldReaskEmptyTurn(true, 0L, false, "stop", 0) &&
+            !shouldReaskEmptyTurn(true, 0L, false, "stop", MAX_EMPTY_REASKS) &&
+            !shouldReaskEmptyTurn(true, 1L, false, "stop", 0) &&
+            !shouldReaskEmptyTurn(true, 0L, true, "stop", 0) &&
+            !shouldReaskEmptyTurn(true, 0L, false, "length", 0) &&
+            !shouldReaskEmptyTurn(false, 0L, false, "stop", 0) &&
+            emptyTurnReaskPrompt(true).contains("tool call") && emptyTurnReaskPrompt(false).contains("final answer")) {
+            "自检失败：V5 纯思考空回合补问判定"
+        }
 
         synchronized(sessionsLock) { check(sessions.isEmpty()) { "自检失败：自检不应污染会话缓存" } }
     }

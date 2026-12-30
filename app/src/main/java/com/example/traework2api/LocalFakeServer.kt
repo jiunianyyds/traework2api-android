@@ -312,6 +312,13 @@ class LocalFakeServer(initialApiKey: String) {
                 "自检失败：工具参数分片未拼全，得到 [${tfn.optString("arguments")}]"
             }
             check(tMsg.has("content")) { "自检失败：有工具调用时 content 仍需存在（可为空串）" }
+            val reasoningOnly = listOf(
+                "data: {\"id\":\"c4\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"只思考\"}}]}\n\n"
+            )
+            val roAgg = aggregateChunks(reasoningOnly, "m4")
+            check(!hasVisibleAnswer(roAgg) && hasVisibleAnswer(agg) && hasVisibleAnswer(toolAgg)) {
+                "自检失败：仅 reasoning 不得视为可见回答（非流式必须报错）"
+            }
 
             // 客户端断开检测：客户端点“取消/停止”关连接必须触发上游取消；
             // 正常收尾（finished=true）后再关连接不能误取消。放后台线程做，免得 StrictMode 记录主线程网络操作。
@@ -696,6 +703,13 @@ class LocalFakeServer(initialApiKey: String) {
                 // 非流式：usage 是最后一帧整块带回来的，缓存字段同样要归一
                 // （流式路径已在 TraeUpstream.writeChunk 里做过一次，这里是幂等的）。
                 .apply { usage?.let { put("usage", TraeUpstream.normalizeUsage(it)) } }
+        }
+
+        /** 非流式聚合结果是否真的有可见输出（正文或工具调用）；只有 reasoning 不算成功。 */
+        internal fun hasVisibleAnswer(agg: JSONObject): Boolean {
+            val msg = agg.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message") ?: return false
+            return msg.optString("content", "").isNotEmpty() ||
+                (msg.optJSONArray("tool_calls")?.length() ?: 0) > 0
         }
     }
 
@@ -1101,18 +1115,18 @@ class LocalFakeServer(initialApiKey: String) {
                     }
                 }
                 if (collected != null) {
-                    // 非流式收尾。**上游在吐出任何正文之前就失败时必须回 502**：
-                    // 以前这里无条件 `aggregateChunks` 再写 200，而错误帧是 `event: error` +
-                    // 字符串 data，聚合器只认 `data:{…}`，会把错误全部丢掉 ——
-                    // 客户端于是收到一个 HTTP 200、`content:""`、`finish_reason:"stop"` 的
-                    // "成功"响应，既不报错也不会重试，用户只能看到空气泡。
-                    if (!streaming && err != null) {
+                    // 非流式收尾。**上游没有产出可见正文/工具调用时必须回 502**：
+                    // 即使已经吐过 reasoning 帧（以前会置 streaming=true 并走 200 聚合），
+                    // 只要没有可见正文和工具调用，聚合结果就是 HTTP 200 + content:"" + stop 的
+                    // "成功"空响应，会静默吞错；所以这里统一按 hasVisibleAnswer 判断。
+                    val aggregated = aggregateChunks(collected, model)
+                    if (err != null && !hasVisibleAnswer(aggregated)) {
                         writeJson(out, 502, openAIError("upstream_error", TraeUpstream.soloErrorMessage(err)))
                     } else {
                         // ponytail: 上游"已经吐了半截正文再中断"时仍回 200（内容保留给用户），
                         // finish_reason 由 done 帧决定；要精确区分截断，得在聚合结果里加自定义字段，
                         // 那会破坏 OpenAI 兼容性，暂不做。
-                        writeJson(out, 200, aggregateChunks(collected, model))
+                        writeJson(out, 200, aggregated)
                     }
                 }
                 return
