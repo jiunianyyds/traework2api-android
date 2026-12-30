@@ -3,6 +3,18 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.89] - 2026-12-30
+`versionName` 0.4.88 → **0.4.89**、`versionCode` 92 → **93**。
+
+1. **V3 兜底补齐 `available_tool_list` 16 槽**（`TraeAgentV3Upstream.kt`）：上游 12-26 起对 `create_agent_task` 的 `available_tool_list` 少于 10 项返回 `403 access_rejected [U002]`。现改为已声明工具优先按 `client_<name>` 填入，不足 16 项用 `__trae_client_tool_slot_N` 占位名补齐（响应中指向占位名的工具调用按未声明工具丢弃，不会暴露给下游）；自检断言有无工具、工具较少时列表均为 16 项且名字唯一。
+2. **V3 prompt 按 token + UTF-8 字节双预算裁剪**（`TraeAgentV3Upstream.kt`）：上游除约 128k token 规模门外，实测 V3 请求体把 prompt 多份内嵌后超过约 515KB 即 `403 U002`（本机实测：43k 汉字≈129KB 通过、44k 失败；100k ASCII 通过、140k 失败）。`flatten` 新增预算参数，`buildTask` 传入 `INPUT_TOKEN_BUDGET = 100_000` 与 `PROMPT_BYTE_BUDGET = 112_000`；先按 `User:` 轮次从最旧整轮省略并加省略提示，最新一轮仍超预算时按码点保尾（同时受 token 与字节上限约束）并加截断提示；系统提示计入同一预算。仅按 100k token 预算时汉字约 300KB 仍会撞 U002，故以字节上限为主。
+3. **V3 会话盐与 4011 换盐重试**（`TraeAgentV3Upstream.kt`）：`conversation_id` 加入按会话 basis 维护的内存盐（最多 512 条，满了整体清空），流内 `4011`（非 `4011_denied`）在尚未输出 choices、未取消时轮换盐并重试一次，换盐后 `conversation_id` 变为新的稳定值；`4011_denied` 不重试。
+4. **V3 流内错误分类对齐**（`TraeAgentV3Upstream.kt`）：SSE `error` 事件改为走与 HTTP 相同的 `classifyHttpError`，能识别 `4011 + access_rejected [U002]`（归 `agent:4011_denied`），普通 `4011` 仍归 `agent:4011`，不再只取 code 丢弃 message 分类。
+5. **V5 过滤子智能体事件**（`TraeAgentV5Upstream.kt`）：`readV5Events` 在解析 JSON 后丢弃带非空 `parent_agent_run_id` 的事件（子任务正文、思考、工具调用、用量、结束事件都不再串入父级结果）；字段缺失或为 `null` 的普通事件不受影响。
+6. **token 估算保守化**（`TraeAgentV5Upstream.kt`）：`estimateTokens` 改为按码点计算，CJK（含扩展 B）与非 BMP 字符（emoji 等）按 1 token，其余 BMP 字符按 0.4 token/字（旧口径 0.25 对英文、代码、工具输出偏低）；`tailByTokens` 同步按码点回退，避免截断代理对。V5 的 150000 token 预算与 100000 重建预算不变。
+7. **文档与仓库卫生**：README「致谢与许可」与 `NOTICE` 删除已下线的 Sliverkiss/traework2api 条目（NOTICE 后续条目重编号）；`.gitignore` 增加 `.agent-teams/`、`.dsh-meow/`；README / 使用说明同步版本与 token 估算口径。
+8. **验证与产物**：`gradlew.bat clean` 后 `compileDebugKotlin --offline`、`build-apk.ps1` 均成功；MuMu Android 12 模拟器覆盖安装 0.4.89 后冷启动，日志 `TraeUpstream: 上游自检全部通过`（含 16 槽、token/字节裁剪、换盐、SSE 分类、子智能体过滤、token 估算新断言），`MainActivity` 前台运行、无崩溃日志。真实账号实测（CN 号，当前账号 V5 对 `deepseek-v4.1-flash-1214`/`doubao-seed-2.2-turbo`/`kimi-k3.2-flash` 均返回 `4011_denied`，全部走 V3 兜底）：`/healthz` 200、`/v1/models` 25 个；非流式与流式均返回 `OK`（流式含 `[DONE]`）；工具调用返回 `get_weather({"city":"北京"})`，回灌结果后 `doubao-seed-2.2-turbo` 总结为「北京今天的天气：晴，气温 12℃」；长上下文（V5 拒绝后 V3 兜底）实测 43k 汉字（≈129KB）通过、44k 汉字 403，100k ASCII 通过、140k ASCII 403，据此加字节上限后 46k 汉字（裁剪到 40,115 prompt tokens）、128k 汉字（40,079）、140k ASCII（83,906）均返回预期，4 万字旧轮 + 新轮多轮对话只保留最新轮（4,701）正常回复；V5 子智能体过滤与 token 估算因该号 V5 被拒仅由启动自检覆盖。APK：`out/TraeWork2API-0.4.89-debug.apk`（2045275 字节，SHA-256 `2C52AEA1907C314C654F7A1BD708FF3436A3B9D9D72204369F9B364E05395168`）。本版仅本地提交，未推送、未发布。
+
 ## [0.4.88] - 2026-12-27
 `versionName` 0.4.87 → **0.4.88**、`versionCode` 91 → **92**。
 

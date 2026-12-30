@@ -31,16 +31,32 @@ internal object TraeAgentV3Upstream {
     internal const val CLIENT_VERSION = "3.4.38"
     internal const val CLIENT_CODE = "20261124"
     internal const val PREFERENCE_MS = 3_600_000L
+    /** V3 create_agent_task 的 prompt token 预算：上游存在约 128k token 的规模门，留足估算余量取 100k。 */
+    internal const val INPUT_TOKEN_BUDGET = 100_000
+    /**
+     * V3 prompt 的 UTF-8 字节预算：请求体里 prompt 会被 query/user_input/render_context 多份内嵌，
+     * 实测单份 UTF-8 超过约 128KB（整包约 515KB）即 403 U002（43k 汉字≈129KB 通过、44k 失败；100k ASCII 通过、140k 失败）。
+     * 留余量取 112KB，统一兜住字节门与 token 门。
+     */
+    internal const val PROMPT_BYTE_BUDGET = 112_000
+    /** create_agent_task 的 available_tool_list 至少 10 项才过准入（2026-12-26 起），统一补到 16 槽。 */
+    internal const val TOOL_SLOT_COUNT = 16
+    private const val SLOT_PREFIX = "__trae_client_tool_slot_"
+    private const val OMITTED_NOTE = "[Earlier messages were omitted to fit the context window.]\n"
+    private const val CUT_START_NOTE = "[The start of this message was omitted to fit the context window.]\n"
+    private const val MAX_SALT_KEYS = 512
     private const val BASE_KEY_HEX = "6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955"
     private const val OLD_IMAGE = "[历史图片（早前轮次已发过，本轮未重新附上）]"
     /** 首事件后的空闲截止：排队/心跳事件会重置它，正文/思考/工具/用量/完成事件才解除它。 */
     internal const val AGENT_CONTENT_TIMEOUT_MS = 20_000L
     private val random = SecureRandom()
     private val preference = ConcurrentHashMap<String, Long>()
+    /** conversation_id 盐表：key 为不含盐的会话 basis，value 轮换次数（0 或不含即沿用旧 conversation_id）。 */
+    private val conversationSalts = ConcurrentHashMap<String, Long>()
 
     internal data class Flat(val prompt: String, val system: String, val firstUser: String)
     internal data class Tools(val list: JSONArray, val names: JSONObject, val declared: LinkedHashSet<String>)
-    internal data class Task(val body: JSONObject, val tools: Tools)
+    internal data class Task(val body: JSONObject, val tools: Tools, val convBasis: String)
     internal data class Sealed(val body: String, val pin: String, val at: String)
     internal data class Outbound(val request: Request, val sealed: Sealed)
 
@@ -81,6 +97,18 @@ internal object TraeAgentV3Upstream {
     internal fun clearPreference(region: TraeRegion, uid: String) {
         preference.remove(preferenceKey(region, uid))
     }
+
+    internal fun saltFor(basis: String): Long = conversationSalts[basis] ?: 0L
+
+    /** 换一次会话盐：conversation_id 变成新的稳定值，后续同会话沿用新盐；表满时整体清空（最坏只丢连续性）。 */
+    internal fun rotateSalt(basis: String): Long {
+        if (conversationSalts.size >= MAX_SALT_KEYS && !conversationSalts.containsKey(basis)) conversationSalts.clear()
+        val next = (conversationSalts[basis] ?: 0L) + 1L
+        conversationSalts[basis] = next
+        return next
+    }
+
+    private fun conversationBasis(basis: String, salt: Long): String = if (salt == 0L) basis else "$basis|salt=$salt"
 
     internal fun seal(
         plain: String,
@@ -148,7 +176,8 @@ internal object TraeAgentV3Upstream {
         }
     }.filter { it.isNotEmpty() }.joinToString("\n").trim()
 
-    internal fun flatten(messages: JSONArray?): Flat? {
+    /** 把 OpenAI messages 压成 V3 的纯文本 prompt；`promptBudget > 0` 时按 token 预算裁剪（默认 0 不裁剪）。 */
+    internal fun flatten(messages: JSONArray?, promptBudget: Int = 0): Flat? {
         if (messages == null) return null
         var turn = messages.length()
         while (turn > 0 && messages.optJSONObject(turn - 1)?.optString("role")?.lowercase(Locale.US) == "user") turn--
@@ -211,7 +240,67 @@ internal object TraeAgentV3Upstream {
             }
         }
         if (blocks.isEmpty()) return null
-        return Flat(blocks.joinToString("\n\n"), system.joinToString("\n\n"), firstUser)
+        val systemText = system.joinToString("\n\n")
+        val prompt = if (promptBudget > 0) fitPrompt(blocks, systemText, promptBudget) else blocks.joinToString("\n\n")
+        return Flat(prompt, systemText, firstUser)
+    }
+
+    /**
+     * 按 token 与 UTF-8 字节双预算裁剪 transcript：先按 `User:` 轮次边界从最旧整轮丢弃并加省略提示；
+     * 最新一轮仍超预算时保留尾部并带省略提示。系统提示计入同一口径。
+     */
+    private fun fitsPrompt(text: String, budgetTokens: Int, budgetBytes: Int): Boolean =
+        text.toByteArray(Charsets.UTF_8).size <= budgetBytes &&
+            TraeAgentV5Upstream.estimateTokens(text) <= budgetTokens
+
+    private fun fitPrompt(
+        blocks: List<String>, systemText: String, budgetTokens: Int,
+        budgetBytes: Int = PROMPT_BYTE_BUDGET,
+    ): String {
+        val budget = budgetTokens - TraeAgentV5Upstream.estimateTokens(systemText)
+        val byteBudget = budgetBytes - systemText.toByteArray(Charsets.UTF_8).size
+        if (budget <= 0 || byteBudget <= 0) return ""
+        val all = blocks.joinToString("\n\n")
+        if (fitsPrompt(all, budget, byteBudget)) return all
+        val starts = ArrayList<Int>()
+        for (i in blocks.indices) if (blocks[i].startsWith("User: ")) starts.add(i)
+        if (starts.isEmpty()) starts.add(0)
+        for (gi in starts.indices) {
+            val body = blocks.subList(starts[gi], blocks.size).joinToString("\n\n")
+            val text = if (gi > 0) OMITTED_NOTE + body else body
+            if (fitsPrompt(text, budget, byteBudget)) return text
+        }
+        val newest = blocks.subList(starts.last(), blocks.size).joinToString("\n\n")
+        val roomTokens = budget - TraeAgentV5Upstream.estimateTokens(CUT_START_NOTE)
+        val roomBytes = byteBudget - CUT_START_NOTE.toByteArray(Charsets.UTF_8).size
+        if (roomTokens <= 0 || roomBytes <= 0) return ""
+        return CUT_START_NOTE + tailByLimits(newest, roomTokens, roomBytes)
+    }
+
+    /** 保留尾部直到 token 或 UTF-8 字节任一预算将超；按码点回退，不会截断代理对。 */
+    private fun tailByLimits(text: String, budgetTokens: Int, budgetBytes: Int): String {
+        var at = text.length
+        var cost = 0.0
+        var bytes = 0
+        while (at > 0) {
+            val cp = text.codePointBefore(at)
+            val c = when {
+                cp in 0x2E80..0x9FFF || cp in 0xF900..0xFAFF || cp in 0xFE30..0xFE4F ||
+                    cp in 0xFF00..0xFFEF || cp in 0x20000..0x2FA1F || cp >= 0x10000 -> 1.0
+                else -> 0.4
+            }
+            val b = when {
+                cp < 0x80 -> 1
+                cp < 0x800 -> 2
+                cp < 0x10000 -> 3
+                else -> 4
+            }
+            if (cost + c > budgetTokens || bytes + b > budgetBytes) break
+            cost += c
+            bytes += b
+            at -= Character.charCount(cp)
+        }
+        return text.substring(at)
     }
 
     private val EMPTY_SCHEMA = "{\"type\":\"object\",\"properties\":{}}"
@@ -259,6 +348,20 @@ internal object TraeAgentV3Upstream {
             .put("tools", tools))
         val names = JSONObject().put("client", JSONArray(declared.toList()))
         return Tools(list, names, declared)
+    }
+
+    /**
+     * create_agent_task 的 available_tool_list：2026-12-26 起上游要求至少 10 项，
+     * 否则 403 `{"code":4011,"message":"access_rejected [U002]"}`。
+     * 真实工具按 `client_<name>` 优先填入，不足 16 项用 `__trae_client_tool_slot_N` 占位名补齐
+     * （占位名不在 declared 中，响应侧的工具调用按未声明工具丢弃，不会暴露给下游）。
+     */
+    internal fun availableToolList(tools: Tools): JSONArray {
+        val out = JSONArray()
+        for (name in tools.declared) out.put("client_$name")
+        var i = 0
+        while (out.length() < TOOL_SLOT_COUNT) out.put(SLOT_PREFIX + i++)
+        return out
     }
 
     private fun stableUuid(basis: String): String {
@@ -321,7 +424,7 @@ internal object TraeAgentV3Upstream {
         randomId: () -> String = ::id24,
         sessionId: String? = null,
     ): Task? {
-        val flat = flatten(prepared.optJSONArray("messages")) ?: return null
+        val flat = flatten(prepared.optJSONArray("messages"), INPUT_TOKEN_BUDGET) ?: return null
         val model = prepared.optString("config_name", prepared.optString("model"))
         val deviceId = TraeUpstream.deviceIdFor(uid)
         val tools = toolsOf(prepared)
@@ -338,7 +441,7 @@ internal object TraeAgentV3Upstream {
             .put("file_path", "SYSTEM_INSTRUCTIONS.md").put("content", flat.system).put("rule_type", "always_apply"))
         val body = JSONObject()
             .put("agent_id", JSONObject.NULL).put("tunnel_id", JSONObject.NULL).put("is_custom_model", false)
-            .put("provider", "").put("conversation_id", stableUuid(basis)).put("session_id", sessionId ?: randomId())
+            .put("provider", "").put("conversation_id", stableUuid(conversationBasis(basis, saltFor(basis)))).put("session_id", sessionId ?: randomId())
             .put("user_id", uid).put("device_id", deviceId).put("ide_version", CLIENT_VERSION)
             .put("plugin_channel", "stable_cn").put("agent_type", "solo_agent").put("function", "solo_agent")
             .put("config_name", model).put("model_name", model).put("config_source", 1).put("agent_version", "v3")
@@ -350,7 +453,7 @@ internal object TraeAgentV3Upstream {
                 .put("messages", JSONArray().put(JSONObject().put("type", "text").put("text_content", prompt)))
                 .put("query", query))
             .put("history_id_list", JSONArray()).put("missing_history", JSONObject.NULL)
-            .put("available_tool_list", JSONArray()).put("mcp_tool_list", tools.list).put("mcp_tool_name", tools.names)
+            .put("available_tool_list", availableToolList(tools)).put("mcp_tool_list", tools.list).put("mcp_tool_name", tools.names)
             .put("render_context", JSONObject().put("variables", variables(deviceId, model, flat.copy(prompt = prompt), now).toString())
                 .put("references", JSONObject()))
             .put("request_seq", 1).put("queue_id", JSONObject.NULL).put("custom_agent_list", JSONArray())
@@ -365,7 +468,7 @@ internal object TraeAgentV3Upstream {
             .put("is_remote_req", false).put("mcp_folder_base_path", "")
             .put("enable_decouple_model_extra_config", true).put("history_message_limit", 600)
             .put("raw_rules", rawRules)
-        return Task(body, tools)
+        return Task(body, tools, basis)
     }
 
     internal fun outbound(
@@ -458,41 +561,62 @@ internal object TraeAgentV3Upstream {
         if (cancel?.isCancelled == true) { settle(null, "cancelled"); return }
         var watchdog: FirstEventWatchdog? = null
         var contentWatchdog: IdleWatchdog? = null
+        var saltRetried = false
         try {
-            val task = buildTask(prepared, token, uid, sessionId = attempt?.sessionId)
-            if (task == null) { settle(null, "agent:ineligible"); return }
-            val call = client.newCall(outbound(task, token, uid).request)
-            cancel?.register(call)
-            val wd = FirstEventWatchdog(TraeUpstream.AGENT_FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
-            watchdog = wd
-            val cwd = IdleWatchdog(AGENT_CONTENT_TIMEOUT_MS) { runCatching { call.cancel() } }
-            contentWatchdog = cwd
-            try {
-                call.execute().use { response ->
-                    if (!response.isSuccessful) {
-                        attempt?.diag = TraeUpstream.diagHeaders(response.headers)
-                        val errBody = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
-                        settle(null, classifyHttpError(response.code, errBody)); return
-                    }
-                    val reader = BufferedReader(InputStreamReader(response.body!!.byteStream(), Charsets.UTF_8))
-                    consume(reader, prepared.optString("model"), task.tools.declared, out, cancel, { u, e ->
-                        settle(u, mapSilentError(
-                            e, wd.timedOut, attempt?.firstEvent == true,
-                            cancel?.isCancelled == true, "agent:silent",
-                        ))
-                    }, onFirstEvent = {
-                        wd.firstEvent()
-                        attempt?.onFirstEvent()
-                    }, onProgress = {
-                        cwd.disarm()
-                    }, onActivity = {
-                        cwd.kick()
-                    }, onQueue = onQueue, onQueueEnd = onQueueEnd)
+            while (true) {
+                var emittedChoice = false
+                val trackedOut: (String) -> Unit = { s ->
+                    if (s.contains("\"choices\"")) emittedChoice = true
+                    out(s)
                 }
-            } finally {
-                wd.disarm()
-                cwd.disarm()
-                cancel?.unregister(call)
+                var usage: JSONObject? = null
+                var err: String? = null
+                val task = buildTask(prepared, token, uid, sessionId = attempt?.sessionId)
+                if (task == null) { settle(null, "agent:ineligible"); return }
+                val call = client.newCall(outbound(task, token, uid).request)
+                cancel?.register(call)
+                val wd = FirstEventWatchdog(TraeUpstream.AGENT_FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
+                watchdog = wd
+                val cwd = IdleWatchdog(AGENT_CONTENT_TIMEOUT_MS) { runCatching { call.cancel() } }
+                contentWatchdog = cwd
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            attempt?.diag = TraeUpstream.diagHeaders(response.headers)
+                            val errBody = runCatching { response.body?.string().orEmpty() }.getOrDefault("")
+                            err = classifyHttpError(response.code, errBody)
+                        } else {
+                            val reader = BufferedReader(InputStreamReader(response.body!!.byteStream(), Charsets.UTF_8))
+                            consume(reader, prepared.optString("model"), task.tools.declared, trackedOut, cancel, { u, e ->
+                                usage = u
+                                err = mapSilentError(
+                                    e, wd.timedOut, attempt?.firstEvent == true,
+                                    cancel?.isCancelled == true, "agent:silent",
+                                )
+                            }, onFirstEvent = {
+                                wd.firstEvent()
+                                attempt?.onFirstEvent()
+                            }, onProgress = {
+                                cwd.disarm()
+                            }, onActivity = {
+                                cwd.kick()
+                            }, onQueue = onQueue, onQueueEnd = onQueueEnd)
+                        }
+                    }
+                } finally {
+                    wd.disarm()
+                    cwd.disarm()
+                    cancel?.unregister(call)
+                }
+                // 普通 4011 且尚未输出任何 choices：换一个 conversation_id 同请求重试一次（防中毒会话一直 4011）。
+                // U002 准入拒绝（agent:4011_denied）不重试。
+                if (err == "agent:4011" && !saltRetried && !emittedChoice && cancel?.isCancelled != true) {
+                    saltRetried = true
+                    rotateSalt(task.convBasis)
+                    continue
+                }
+                settle(usage, err)
+                return
             }
         } catch (e: Exception) {
             if (contentWatchdog?.timedOut == true) {
@@ -540,7 +664,9 @@ internal object TraeAgentV3Upstream {
     private fun errorCode(data: JSONObject): String {
         val nested = data.optJSONObject("error")
         val raw = if (data.has("code") && !data.isNull("code")) data.opt("code") else nested?.opt("code")
-        return raw?.toString()?.takeIf { it.isNotBlank() && it != "null" } ?: "unknown"
+        if (raw == null || raw.toString().isBlank() || raw.toString() == "null") return "unknown"
+        // 与 HTTP 级分类保持同一口径：流内 4011 + access_rejected [U002] 也归 4011_denied，U001/compaction 归 context_too_long。
+        return classifyHttpError(200, data.toString()).removePrefix("agent:")
     }
 
     private fun stringValue(data: JSONObject, key: String): String = (data.opt(key) as? String)?.trim().orEmpty()
@@ -812,6 +938,46 @@ internal object TraeAgentV3Upstream {
             .put(JSONObject().put("type", "input_image"))))
         check(flatten(currentImage) == null && flatten(JSONArray()) == null) { "自检失败：当前图片必须排除 agent-v3" }
 
+        // V3 预算裁剪：按 User: 轮次边界从最旧整轮省略；单条超长保尾；默认（预算 0）不裁剪
+        val manyTurns = JSONArray()
+            .put(JSONObject().put("role", "user").put("content", "最早标记" + "旧".repeat(200)))
+            .put(JSONObject().put("role", "assistant").put("content", "旧回答"))
+            .put(JSONObject().put("role", "user").put("content", "最新问题"))
+        val trimmedFlat = flatten(manyTurns, 80)!!
+        check(trimmedFlat.prompt.contains(OMITTED_NOTE) && trimmedFlat.prompt.contains("最新问题") &&
+            !trimmedFlat.prompt.contains("最早标记") &&
+            TraeAgentV5Upstream.estimateTokens(trimmedFlat.prompt) <= 80) {
+            "自检失败：agent-v3 预算裁剪应从最旧整轮省略"
+        }
+        val singleHuge = JSONArray().put(JSONObject().put("role", "user")
+            .put("content", "头部标记" + "中".repeat(300) + "尾部标记"))
+        val tailFlat = flatten(singleHuge, 60)!!
+        check(tailFlat.prompt.contains(CUT_START_NOTE) && tailFlat.prompt.contains("尾部标记") &&
+            !tailFlat.prompt.contains("头部标记") && TraeAgentV5Upstream.estimateTokens(tailFlat.prompt) <= 60) {
+            "自检失败：agent-v3 单条超长必须保尾并带省略提示"
+        }
+        check(flatten(manyTurns)!!.prompt.contains("最早标记")) { "自检失败：默认预算 0 时 flatten 不得裁剪" }
+        // 字节预算：V3 请求体多份内嵌 prompt，实测单份 UTF-8 超过约 128KB（整包约 515KB）会 403 U002
+        val byteTrimmed = fitPrompt(listOf("User: 头部标记" + "中".repeat(220) + "尾部标记"), "", INPUT_TOKEN_BUDGET, 300)
+        check(byteTrimmed.toByteArray(Charsets.UTF_8).size <= 300 && byteTrimmed.contains(CUT_START_NOTE) &&
+            byteTrimmed.contains("尾部标记") && !byteTrimmed.contains("头部标记")) {
+            "自检失败：agent-v3 字节预算裁剪必须保尾且不超上限（bytes=${byteTrimmed.toByteArray(Charsets.UTF_8).size}）"
+        }
+        val byteTurns = listOf("User: 旧字节标记" + "中".repeat(60), "User: 新字节问题")
+        val byteTurnFlat = fitPrompt(byteTurns, "", INPUT_TOKEN_BUDGET, 100)
+        check(byteTurnFlat.contains(OMITTED_NOTE) && byteTurnFlat.contains("新字节问题") &&
+            !byteTurnFlat.contains("旧字节标记") && byteTurnFlat.toByteArray(Charsets.UTF_8).size <= 100) {
+            "自检失败：agent-v3 字节预算裁剪应优先整轮省略旧消息"
+        }
+        val hugeMsg = JSONArray().put(JSONObject().put("role", "user")
+            .put("content", "头标" + "中".repeat(50_000) + "尾标"))
+        val hugeFlat = flatten(hugeMsg, INPUT_TOKEN_BUDGET)!!
+        check(hugeFlat.prompt.toByteArray(Charsets.UTF_8).size <= PROMPT_BYTE_BUDGET &&
+            hugeFlat.prompt.contains(CUT_START_NOTE) && hugeFlat.prompt.contains("尾标") &&
+            !hugeFlat.prompt.contains("头标")) {
+            "自检失败：agent-v3 默认预算必须按字节上限裁剪超长中文（bytes=${hugeFlat.prompt.toByteArray(Charsets.UTF_8).size}）"
+        }
+
         val prepared = JSONObject().put("model", "glm-5-max").put("config_name", "glm-5-max")
             .put("session_id", "client-session").put("messages", messages)
             .put("tools", JSONArray()
@@ -827,10 +993,14 @@ internal object TraeAgentV3Upstream {
             body.getString("session_id") == "id-0" && body.getJSONObject("user_input").getString("id") == "id-1") {
             "自检失败：agent-v3 body 基础字段/模型原名/session"
         }
+        val slotNames = (0 until body.getJSONArray("available_tool_list").length())
+            .map { body.getJSONArray("available_tool_list").getString(it) }
         check(body.getJSONObject("mcp_tool_name").getJSONArray("client").length() == 2 &&
             body.getJSONArray("mcp_tool_list").getJSONObject(0).getString("server_name") == "client" &&
-            body.getJSONArray("available_tool_list").length() == 0 && body.getJSONArray("raw_rules").length() == 1) {
-            "自检失败：agent-v3 MCP map/raw_rules"
+            slotNames.size == TOOL_SLOT_COUNT && slotNames.take(2) == listOf("client_weather", "client_calc") &&
+            slotNames.drop(2) == (0 until TOOL_SLOT_COUNT - 2).map { "__trae_client_tool_slot_$it" } &&
+            slotNames.toSet().size == TOOL_SLOT_COUNT && body.getJSONArray("raw_rules").length() == 1) {
+            "自检失败：agent-v3 MCP map/available_tool_list 16 槽/raw_rules slotNames=$slotNames"
         }
         val toolPrompt = flat.prompt + "\n\nAvailable tools: weather, calc.\n" +
             "Only these can be run in this conversation. Call a listed tool by its listed name, as client_<name>, or through run_mcp with server_name \"client\" and tool_name set to a listed name. Do not call any other tool, even if an earlier turn made one."
@@ -851,12 +1021,25 @@ internal object TraeAgentV3Upstream {
         check(fixedSession.body.getString("session_id") == "req-session") {
             "自检失败：agent-v3 必须复用请求级 session_id"
         }
+        // 换盐：conversation_id 变化且之后保持稳定
+        val rotatedSalt = rotateSalt(task.convBasis)
+        val third = buildTask(prepared, "jwt", "u-1", Date(0), { "id-${nextId++}" })!!
+        val fourth = buildTask(prepared, "jwt", "u-1", Date(0), { "id-${nextId++}" })!!
+        check(rotatedSalt == 1L && third.body.getString("conversation_id") != body.getString("conversation_id") &&
+            fourth.body.getString("conversation_id") == third.body.getString("conversation_id")) {
+            "自检失败：换盐后 conversation_id 必须变化且随后保持稳定"
+        }
         val withoutSession = JSONObject(prepared.toString()).apply { remove("session_id") }
         check(buildTask(withoutSession, "jwt", "u-2")!!.body
             .getString("conversation_id") != buildTask(withoutSession, "jwt", "u-1")!!.body
             .getString("conversation_id")) { "自检失败：conversation 必须按 uid 隔离" }
         val none = JSONObject(prepared.toString()).put("tool_choice", "none")
         check(toolsOf(none).declared.isEmpty()) { "自检失败：tool_choice none" }
+        val noneSlots = availableToolList(toolsOf(none))
+        check(noneSlots.length() == TOOL_SLOT_COUNT &&
+            (0 until TOOL_SLOT_COUNT).all { noneSlots.getString(it) == "__trae_client_tool_slot_$it" }) {
+            "自检失败：无声明工具时 available_tool_list 也必须补满 16 个占位槽"
+        }
         val named = JSONObject(prepared.toString()).put("tool_choice", "calc")
         check(toolsOf(named).declared == linkedSetOf("calc")) { "自检失败：具名 tool_choice" }
         check(JSONObject(buildTask(none, "jwt", "u-1")!!.body.getJSONObject("render_context").getString("variables"))
@@ -977,6 +1160,17 @@ internal object TraeAgentV3Upstream {
             "自检失败：client_ 原生直调必须归一为声明工具，内置 finish 不得放行"
         }
 
+        // 占位槽工具名（__trae_client_tool_slot_N）不在声明工具里：模型若误调用必须直接丢弃，不暴露给客户端
+        val slotRaw = event("output", JSONObject().put("response", "hi")) +
+            event("tool_call", JSONObject().put("toolcall_id", "slot1")
+                .put("tool_name", "__trae_client_tool_slot_3").put("arguments", JSONObject())) +
+            event("turn_completion", JSONObject().put("task_completion", true))
+        val slotOut = ArrayList<String>()
+        var slotErr: String? = null
+        consume(slotRaw.reader().buffered(), "m", setOf("read_file"), slotOut::add, null, { _, e -> slotErr = e })
+        check(slotErr == null && !slotOut.joinToString("").contains("tool_calls") &&
+            slotOut.joinToString("").contains("hi")) { "自检失败：占位槽工具调用必须丢弃，err=$slotErr" }
+
         val multiUsageRaw = event("output", JSONObject().put("response", "done")) +
             event("token_usage", JSONObject().put("prompt_tokens", 100).put("completion_tokens", 10)
                 .put("prompt_tokens_details", JSONObject().put("cached_tokens", 40))
@@ -1011,6 +1205,17 @@ internal object TraeAgentV3Upstream {
             consume(bad.reader().buffered(), "m", emptySet(), out::add, null, { _, e -> count++; error = e })
             check(count == 1 && error != null && out.count { it == "data: [DONE]\n\n" } <= 1) {
                 "自检失败：agent-v3 error/empty/EOF 必须失败且收尾幂等"
+            }
+        }
+        // 流内错误分类与 HTTP 级同口径：4011 + access_rejected [U002] 归 4011_denied，普通 4011 仍归 4011
+        run {
+            var deniedErr: String? = null
+            consume(event("error", JSONObject().put("code", 4011).put("message", "access_rejected [U002]"))
+                .reader().buffered(), "m", emptySet(), {}, null, { _, e -> deniedErr = e })
+            var plainErr: String? = null
+            consume("{\"code\":4011,\"message\":\"rate limited\"}".reader().buffered(), "m", emptySet(), {}, null, { _, e -> plainErr = e })
+            check(deniedErr == "agent:4011_denied" && plainErr == "agent:4011") {
+                "自检失败：V3 流内 4011 分类 denied=$deniedErr plain=$plainErr"
             }
         }
 

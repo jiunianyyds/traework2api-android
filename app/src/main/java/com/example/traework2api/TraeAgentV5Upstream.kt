@@ -460,29 +460,48 @@ internal object TraeAgentV5Upstream {
         return sb.toString()
     }
 
-    /** 保守 token 估算：中文等 CJK 字符按 1 字 ≈ 1 token，其余字符按 4 字符 ≈ 1 token。 */
+    /**
+     * 保守 token 估算：中文等 CJK 字符按 1 码点 ≈ 1 token，其余 BMP 字符按 0.4 token/字，
+     * 非 BMP 码点（emoji / 扩展 B）按 1 token。旧口径 0.25/字 对英文、代码、工具输出实测偏低（约 0.36 token/字），
+     * 会低估长会话而撞 4026/U001。
+     */
     internal fun estimateTokens(text: String): Int {
         if (text.isEmpty()) return 0
         var cost = 0.0
-        for (ch in text) cost += if (isCjkChar(ch.code)) 1.0 else 0.25
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            cost += when {
+                isCjkChar(cp) -> 1.0
+                cp >= 0x10000 -> 1.0
+                else -> 0.4
+            }
+            i += Character.charCount(cp)
+        }
         return kotlin.math.ceil(cost).toInt()
     }
 
     private fun isCjkChar(code: Int): Boolean =
         (code in 0x2E80..0x9FFF) || (code in 0xF900..0xFAFF) ||
-            (code in 0xFE30..0xFE4F) || (code in 0xFF00..0xFFEF)
+            (code in 0xFE30..0xFE4F) || (code in 0xFF00..0xFFEF) ||
+            (code in 0x20000..0x2FA1F)
 
-    private fun tailByTokens(text: String, budgetTokens: Int): String {
+    /** 按 token 预算保留文本尾部（按码点回退，不会截断代理对）。 */
+    internal fun tailByTokens(text: String, budgetTokens: Int): String {
         if (budgetTokens <= 0) return ""
         var at = text.length
         var left = budgetTokens.toDouble()
         while (at > 0) {
-            val cost = if (isCjkChar(text[at - 1].code)) 1.0 else 0.25
+            val cp = text.codePointBefore(at)
+            val cost = when {
+                isCjkChar(cp) -> 1.0
+                cp >= 0x10000 -> 1.0
+                else -> 0.4
+            }
             if (left - cost < 0.0) break
             left -= cost
-            at--
+            at -= Character.charCount(cp)
         }
-        if (at > 0 && at < text.length && Character.isLowSurrogate(text[at])) at++
         return text.substring(at)
     }
 
@@ -1121,6 +1140,12 @@ internal object TraeAgentV5Upstream {
         return code
     }
 
+    private fun hasParentAgentRun(o: JSONObject): Boolean {
+        val v = o.opt("parent_agent_run_id") ?: return false
+        if (v == JSONObject.NULL) return false
+        return v.toString().isNotBlank()
+    }
+
     /** 纯 SSE 读循环（不依赖 socket/timer，selfCheck 可用 StringReader 直接测）：收到 request_completion 后继续读到 done/[DONE]/EOF。 */
     internal fun readV5Events(
         reader: BufferedReader,
@@ -1152,6 +1177,8 @@ internal object TraeAgentV5Upstream {
         fun dispatch(evName: String, raw: String) {
             if (raw.isBlank() || r.errCode != null) return
             val o = runCatching { JSONTokener(raw).nextValue() as? JSONObject }.getOrNull() ?: return
+            // 子智能体事件（带非空 parent_agent_run_id）不转发给父级：子任务正文/工具调用/用量/结束事件会污染父级结果。
+            if (hasParentAgentRun(o)) return
             val name = evName.ifEmpty { o.optString("event", o.optString("type", "")) }
             if (o.optString("context_id", "").isNotEmpty()) r.contextId = o.optString("context_id")
             if (name == "error" || (evName.isEmpty() && o.has("code") && !o.has("delta") && !o.has("text") && o.opt("code")?.toString()?.toIntOrNull() != 0)) {
@@ -1970,6 +1997,12 @@ internal object TraeAgentV5Upstream {
             append("event: output_text_delta\ndata: {\"phase\":\"thinking\",\"delta\":\"思\"}\n\n")
             append("event: reasoning_delta\ndata: {\"delta\":\"考\"}\n\n")
             append("event: output_text_delta\ndata: {\"phase\":\"answer\",\"delta\":\"你好\"}\n\n")
+            // 子智能体事件（带 parent_agent_run_id）不得串进父级：正文、思考、工具、用量、结束事件全部丢弃
+            append("event: output_text_delta\ndata: {\"phase\":\"answer\",\"delta\":\"子任务正文\",\"parent_agent_run_id\":\"child-1\"}\n\n")
+            append("event: reasoning_delta\ndata: {\"delta\":\"子任务思考\",\"parent_agent_run_id\":\"child-1\"}\n\n")
+            append("event: tool_call_delta\ndata: {\"tool_call_id\":\"child_tc\",\"tool_name\":\"DeferExecuteTool\",\"parent_agent_run_id\":\"child-1\",\"arguments_delta\":\"{}\"}\n\n")
+            append("event: token_usage\ndata: {\"prompt_tokens\":999,\"completion_tokens\":999,\"parent_agent_run_id\":\"child-1\"}\n\n")
+            append("event: request_completion\ndata: {\"finish_reason\":\"stop\",\"parent_agent_run_id\":\"child-1\"}\n\n")
             append("event: history\ndata: {\"history\":{\"history_id\":\"h1\",\"messages\":\"u1\",\"source\":\"user_input\"}}\n\n")
             append("event: history\ndata: {\"replaces_history_ids\":[\"h1\"],\"history\":{\"history_id\":\"h2\",\"messages\":\"u1u2\",\"source\":\"compaction\"}}\n\n")
             append("event: tool_call_delta\ndata: {\"tool_call_id\":\"tc1\",\"tool_name\":\"DeferExecuteTool\",\"execution_target\":\"harness\",\"index\":0,\"arguments_delta\":\"{\\\"toolName\\\":\\\"mcp_local_get_weather\\\"}\"}\n\n")
@@ -2000,6 +2033,10 @@ internal object TraeAgentV5Upstream {
             "自检失败：V5 token_usage 解析"
         }
         check(r.calls["tc1"]?.finish()?.optString("toolName") == "mcp_local_get_weather") { "自检失败：V5 tool_call_delta 合并" }
+        check(r.calls["child_tc"] == null && r.finishReason == "tool_calls" &&
+            hasParentAgentRun(JSONObject().put("parent_agent_run_id", "child-1")) &&
+            !hasParentAgentRun(JSONObject().put("parent_agent_run_id", JSONObject.NULL)) &&
+            !hasParentAgentRun(JSONObject())) { "自检失败：V5 子智能体事件必须过滤（calls=${r.calls.keys} finish=${r.finishReason}）" }
 
         // 5. 工具分类映射：混合 ToolSearch + DeferExecuteTool、run_mcp、mcp_local_ 直调，内部名零外泄
         val mix = classifyCalls(listOf(
@@ -2070,8 +2107,8 @@ internal object TraeAgentV5Upstream {
             !shouldFallbackV5ToV3("agent:context_too_long") && !shouldFallbackV5ToV3("agent:4026"))
 
         // 9b. 上下文预算：估算口径、按完整轮次裁剪、单条超长保尾、固定部分超预算预判失败
-        check(estimateTokens("你好") == 2 && estimateTokens("abcd") == 1 && estimateTokens("abc") == 1) {
-            "自检失败：token 估算口径（中文 1 字≈1，其他 4 字符≈1）"
+        check(estimateTokens("你好") == 2 && estimateTokens("abcd") == 2 && estimateTokens("abc") == 2 && estimateTokens("😀") == 1) {
+            "自检失败：token 估算口径（中文 1 字≈1，其他 0.4/字，emoji 按码点 1）"
         }
         val longMsgs = msgsJson(
             "system" to "规则",
