@@ -3,6 +3,14 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.92] - 2027-01-01
+`versionName` 0.4.91 → **0.4.92**、`versionCode` 95 → **96**。
+
+1. **流式懒发首帧**（`LocalFakeServer.kt`）：`streamingChat` 不再在进入时先写 `HTTP/1.1 200 OK` + `text/event-stream`，改为第一个带 `choices` 的帧要写出时才写 SSE 响应头；上游在吐出任何 choices 前就失败时，直接按错误类型返回真实 HTTP 错误 JSON（`streamFailure`：4011/4008/429/3004/4017 等 → 429 `rate_limit`；`4011_denied`/`access_rejected` → 403 `access_denied`；`context_too_long`/4026/4044/4001/400/1005/content_security → 400/403；401 → 401；其余 → 502 `upstream_error`），不再伪装成 SSE 200 + 流内错误帧。换号一次重试仍失败时同样回真实状态码；已开始输出 choices 的流仍走原 SSE 错误帧/DONE 逻辑。自检新增 `streamFailure` 映射断言。
+2. **积分监测降频**（`CreditMonitor.kt`）：`TICK_MS` 由 30 秒改为 5 分钟（单账号每天 `/pay/ide_user_ent_usage` 请求从约 2880 次降到 288 次，降低耗电与设备维度风控压力；手动刷新与临期扫描仍可用）；自检新增间隔断言。
+3. **临期优先换号默认关闭**（`CreditMonitor.kt`）：`isExpiryFirstEnabled` 与 `resetExpiryDefaults` 的默认值由 `true → false`（主动切号会打断上游 prompt cache 且增加同 IP 多 uid 风控概率；已保存过该开关值的用户保持原值）。
+4. **验证与产物**：`build-apk.ps1` 成功；MuMu 覆盖安装 0.4.92 冷启动 `TraeUpstream: 上游自检全部通过`、日志 `积分监测已启动（每 300 秒）`、无 FATAL；真号正常流式 `deepseek-v4.1-flash-1214` 返回 200 SSE + `[DONE]`；用 20 万汉字 system 触发 V5 预输出 `agent:context_too_long` 的 stream 请求实测返回 **HTTP 400 + JSON `invalid_request_error`**（不再是 200 SSE），确认懒发首帧生效。APK：`out/TraeWork2API-0.4.92-debug.apk`（2049743 字节，SHA-256 `939D3E6918C31ACAE984A0928FD83A2DB2A47E4EAD86ABE0D283DB2D6D6271A0`）。未推送 GitHub。
+
 ## [0.4.91] - 2027-01-01
 `versionName` 0.4.90 → **0.4.91**、`versionCode` 94 → **95**。
 

@@ -4,7 +4,7 @@
 > 纯原生 Android 实现（Kotlin），**无需 Python、无需 Docker、无需电脑**——装到手机上就能跑。
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/releases-v0.4.91-blue.svg)](CHANGELOG.md)
+[![Latest Release](https://img.shields.io/badge/releases-v0.4.92-blue.svg)](CHANGELOG.md)
 
 ---
 
@@ -73,6 +73,7 @@
 - **选号过滤修复**（0.4.78）：多账号临时选号只使用受支持区域（当前国服）且未冷却的账号，国际服/失效账号不再进入候选或抬高并发上限；逐个候选校验 token，取不到则尝试下一个，减少选错账号导致的上游 403
 - **签到 9074 与结果合并修复**（0.4.79）：一键签到查询状态或 claim 偶发 9074 时等待 2 秒自动重试一次；单账号补签按 uid 合并进当天已有结果，不再覆盖整批 `last_results`；`fetchCheckin` 新增业务码可见，`code=1001` 提示登录失效
 - **过期旧 token 与当前账号卡签到修复**（0.4.80）：续期失败/无 refresh 时只在旧 token 实际未过期才返回，过期返回 null；当前账号卡签到遇 9074 也等待 2 秒重试一次
+- **0.4.92 流式懒发首帧与降频**：流式请求不再一进来就写 `HTTP 200` SSE 头，改为**第一个 choices 帧到达时才写**；上游在吐内容前失败的流式请求直接返回真实 HTTP 错误 JSON（4011/4008 等 → 429、4011_denied/content_security → 403、上下文过长/400 → 400、其余 → 502），不再伪装成 200 + 流内错误；积分监测轮询 `30 秒 → 5 分钟`（每天上游余额请求 2880 → 288 次）；「临期优先换号」默认改为**关**（已保存过开关的用户保持原值）
 - **0.4.91 V5 参数自愈与 V3 请求瘦身**：V5 请求头升到 Trae CN 3.4.44（`20261222`）；V5 遇 `5900000`/`4001`/HTTP 400 时按候选表自动降级 `mode_type 2→0`、`agent_type solo_agent_remote→solo_agent_lite→solo_agent` 重试并在进程内记住该模型（含是否带工具）胜出的组合；V5 输入预算 `150000→180000` token，`4001`/`4044` 纳入上下文重建、V5 HTTP 404 纳入单次 V3 兜底；V3 请求体不再把 prompt 重复内嵌 5 份，只在 `render_context.variables.input` 保留一份（`query`、`user_input.messages/query`、`variables.raw_input` 清空），请求体明显缩小
 - **0.4.90 V5 remote 通道恢复与空回合兜底**：V5 默认 `agent_type` 从已被上游拒绝的 `solo_agent` 改为 `solo_agent_remote`（此前所谓「V5 全部 `4011_denied`」实际是旧 `agent_type` 被拒，V3 兜底仍在但不再是常态）；V5 只输出 reasoning、无正文也无工具调用时同上下文自动补问最多 3 次（带工具按 `ToolSearch`→`DeferExecuteTool` 规则提示），仍为空一律报 `agent:empty`，非流式返回 HTTP 502 而非 200 空成功；修复 `doubao-seed-2.2-turbo` 在 remote 下直调 `mcp_local_<工具名>` 被误判为未映射工具的问题
 - **0.4.89 V3 兜底与风控适配**：V3 兜底的 `available_tool_list` 补到 16 槽（真实工具优先，不足用占位名补齐，规避上游 12-26 起不足 10 项返回 `403 [U002]`），prompt 按 100000 token 且 UTF-8 ≤112KB 双预算从最旧轮次裁剪（实测请求体超约 515KB 会 `403 [U002]`）；V3 流内 4011 在未输出前换会话盐重试一次，流内错误分类与 HTTP 对齐（`4011 + U002` 归 `4011_denied`，不重试、不冷却、不换号）；V5 丢弃带 `parent_agent_run_id` 的子智能体事件，避免子任务串入父级；token 估算改为 CJK 1/字、其余 BMP 字符 0.4/字、emoji 按码点 1（V5 150000 token 预算不变）
@@ -131,7 +132,7 @@
 ## 快速开始（30 秒版）
 
 1. 打开 **[Releases 下载页](https://github.com/jiunianyyds/traework2api-android/releases/latest)**
-   （当前版本为 **v0.4.91**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
+   （当前版本为 **v0.4.92**），下载 `TraeWork2API-x.y.z-debug.apk`，装到手机并打开；
 2. 「账号」页 → 最底部「账号设置」→ 复制国服登录链接 → 浏览器登录 Trae → 把回调链接粘回 App
    （0.4.65 起只保留国服登录入口，国际服登录按钮已置灰关闭）；
 3. 回「概览」页确认服务显示「运行中」（通常已自动启动）；

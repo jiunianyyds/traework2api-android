@@ -144,6 +144,18 @@ class LocalFakeServer(initialApiKey: String) {
             return out
         }
 
+        /** 流式请求在写出任何 choices 前失败：按错误类型回真实 HTTP 状态码与 OpenAI 错误码。 */
+        internal fun streamFailure(err: String): Pair<Int, String> = when {
+            err.contains("4011_denied") || err.contains("access_rejected") -> 403 to "access_denied"
+            err.contains("4011") || err.contains("http:429") || err.contains(":3004") || err.contains(":4017") ||
+                err.contains("4008") || err.contains(":1008") -> 429 to "rate_limit"
+            err.contains("context_too_long") || err.contains(":4026") || err.contains("compaction_required") ||
+                err.contains(":4044") || err.contains(":4001") || err.contains("http:400") -> 400 to "invalid_request_error"
+            err.contains("http:401") -> 401 to "authentication_error"
+            err.contains("1005") || err.contains("content_security") -> 403 to "permission_error"
+            else -> 502 to "upstream_error"
+        }
+
         /**
          * 自检：中文 body 必须按**字节**长度读满。
          * 曾经按字符读（CharArray(contentLength)），中文请求字节数 > 字符数，
@@ -187,6 +199,13 @@ class LocalFakeServer(initialApiKey: String) {
             }
             check(classifyUpstreamError("cancelled") == UpstreamAction.FAIL_FAST) { "自检失败：取消不应换号" }
             check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
+            check(streamFailure("agent:4011") == (429 to "rate_limit") &&
+                streamFailure("agent:4011_denied") == (403 to "access_denied") &&
+                streamFailure("agent:context_too_long") == (400 to "invalid_request_error") &&
+                streamFailure("agent:http:503") == (502 to "upstream_error") &&
+                streamFailure("solo:4008") == (429 to "rate_limit")) {
+                "自检失败：流式预输出失败的真实 HTTP 状态/错误码映射"
+            }
             check(!shouldRejectAllCooling(0, 0)) { "自检失败：无账号不应误走全冷却 429" }
             check(!shouldRejectAllCooling(2, 1)) { "自检失败：冷却结束后应恢复转发" }
             check(!shouldRejectAllCooling(null, 0)) { "自检失败：账号数未知时不应误判全冷却" }
@@ -1020,7 +1039,14 @@ class LocalFakeServer(initialApiKey: String) {
                 runCatching { sock.close() }
             }
         }
-        if (wantsStream) {
+        // 非流式时先攒着，最后一次性聚合成 JSON 再写（见 aggregateChunks）。
+        val collected = if (wantsStream) null else ArrayList<String>()
+        // 懒发首帧：直到第一个带 choices 的帧才写 200 + SSE 头。上游在吐内容前就失败时
+        // 还能回真实 HTTP 状态码（429/403/400/502），客户端与外层换号才能按非 2xx 处理。
+        var sseStarted = false
+        fun ensureSseHeaders() {
+            if (sseStarted) return
+            sseStarted = true
             out.write("HTTP/1.1 200 OK\r\n".toByteArray())
             out.write("Content-Type: text/event-stream\r\n".toByteArray())
             out.write("Cache-Control: no-cache\r\n".toByteArray())
@@ -1031,12 +1057,11 @@ class LocalFakeServer(initialApiKey: String) {
             out.write("Connection: close\r\n\r\n".toByteArray())
             out.flush()
         }
-        // 非流式时先攒着，最后一次性聚合成 JSON 再写（见 aggregateChunks）。
-        val collected = if (wantsStream) null else ArrayList<String>()
 
         // 客户端可能提前断开（Broken pipe），属正常边界：忽略写失败，流转仍继续并记录用量
         fun writeChunk(s: String) {
             if (collected != null) { collected.add(s); return }
+            ensureSseHeaders()
             try { out.write(s.toByteArray(Charsets.UTF_8)); out.flush() } catch (_: java.io.IOException) {}
         }
 
@@ -1102,8 +1127,6 @@ class LocalFakeServer(initialApiKey: String) {
 
             if (next == null) {
                 if (failureFields != null) android.util.Log.w(TAG, "转发失败 $failureFields")
-                // 收尾：把攒下的（正常情况下是错误事件）交给客户端
-                for (p in pending) writeChunk(p)
                 // 诊断用：上游是否真报缓存，看这一行就知道（有 cache 字段才会出现在原始 usage 里）。
                 // 只打 token 数，不含任何对话内容或凭证。
                 usage?.let { android.util.Log.i(TAG, "上游 usage 原始字段: $it") }
@@ -1119,6 +1142,8 @@ class LocalFakeServer(initialApiKey: String) {
                     // 即使已经吐过 reasoning 帧（以前会置 streaming=true 并走 200 聚合），
                     // 只要没有可见正文和工具调用，聚合结果就是 HTTP 200 + content:"" + stop 的
                     // "成功"空响应，会静默吞错；所以这里统一按 hasVisibleAnswer 判断。
+                    // 注意先保留 pending 里的错误帧再聚合（与旧行为一致），下面统一判断。
+                    for (p in pending) writeChunk(p)
                     val aggregated = aggregateChunks(collected, model)
                     if (err != null && !hasVisibleAnswer(aggregated)) {
                         writeJson(out, 502, openAIError("upstream_error", TraeUpstream.soloErrorMessage(err)))
@@ -1128,6 +1153,14 @@ class LocalFakeServer(initialApiKey: String) {
                         // 那会破坏 OpenAI 兼容性，暂不做。
                         writeJson(out, 200, aggregated)
                     }
+                } else if (!sseStarted && err != null) {
+                    // 流式但还没写出任何 choices 就失败：不伪装成 SSE 200，直接回真实 HTTP 错误 JSON。
+                    val failure = err ?: ""
+                    val (status, code) = streamFailure(failure)
+                    writeJson(out, status, openAIError(code, TraeUpstream.soloErrorMessage(failure)))
+                } else {
+                    // 收尾：把攒下的（正常情况下是错误事件/正常尾帧）交给客户端
+                    for (p in pending) writeChunk(p)
                 }
                 return
             }

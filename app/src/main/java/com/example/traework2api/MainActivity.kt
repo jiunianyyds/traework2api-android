@@ -154,7 +154,7 @@ class MainActivity : Activity() {
 
     /**
      * 「积分监测」卡里会被后台监测器改写的控件（状态行）。
-     * 与 [quotaApply] 同一套"原地改文字、不重建页面"的做法 —— 监测器每 30 秒回一次，
+     * 与 [quotaApply] 同一套"原地改文字、不重建页面"的做法 —— 监测器定时回一次，
      * 重建页面会把用户正在看的卡片弹走。
      */
     private var monitorApply: (() -> Unit)? = null
@@ -2894,7 +2894,7 @@ class MainActivity : Activity() {
                 })
             }, top(Tokens.SPACE_2))
             addView(captionText(monitorStatusText()).also { statusView ->
-                // 监测器每 30 秒回调一次，只改这一行文字（重建页面会把滚动位置弹回去）
+                // 监测器定时回调一次，只改这一行文字（重建页面会把滚动位置弹回去）
                 monitorApply = { statusView.text = monitorStatusText(); Motion.fadeState(statusView) }
             }.let { it.setPadding(0, dp(10), 0, 0); it })
         })
@@ -3533,7 +3533,7 @@ class MainActivity : Activity() {
     /**
      * 监测卡的状态行。
      *
-     * 刻意不把"每 30 秒"写成保证：Doze/省电模式会冻结后台线程，间隔会漂。
+     * 刻意不把"每 5 分钟"写成保证：Doze/省电模式会冻结后台线程，间隔会漂。
      * 显示**上次检查的实际时间**，用户看到的才是事实。
      */
     private fun monitorStatusText(): String {

@@ -9,14 +9,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 积分监测：网关服务运行中，每 [TICK_MS]（30 秒）查一次**当前账号**的剩余积分；
+ * 积分监测：网关服务运行中，每 [TICK_MS]（5 分钟）查一次**当前账号**的剩余积分；
  * 低于用户设定的阈值时，自动切到另一个国服账号 —— 优先挑**额度快到期的**
  * （过了期就是 0，留着不如先花掉），到期信息打平时才比余额多少。见 [pickTarget]。
  *
- * ## 为什么是 30 秒而不是更短
+ * ## 为什么是 5 分钟而不是更短
  * [TraeUpstream.fetchUsage] 每次都是一次真实的上游往返（`/pay/ide_user_ent_usage`）。
  * 2 秒一次等于每小时 1800 次，既费电也容易触发上游的设备维度风控（该项目在
- * `X-Device-Id` 派生那段踩过 9074）。30 秒 = 每小时 120 次，单账号。
+ * `X-Device-Id` 派生那段踩过 9074）；30 秒仍有每小时 120 次 / 每天 2880 次；
+ * 5 分钟 = 每小时 12 次 / 每天 288 次，兼顾低余额换号与省电/风控，需要立即刷新时用户可手动点刷新。
  *
  * ## 锁边界（这个类最容易写错的地方）
  * `LocalFakeServer` 在**写出任何响应字节之前**同步调用 `Gateway.credProvider`，
@@ -58,8 +59,8 @@ object CreditMonitor {
     /** 落盘只保留最近这么多条（按读数时间倒序）：账号再多也不会把 prefs 撑大。 */
     private const val BALANCES_KEEP = 50
 
-    /** 轮询间隔。改这里就等于改监控灵敏度，别在别处散落写 30000。 */
-    const val TICK_MS = 30_000L
+    /** 轮询间隔。5 分钟一次（旧版 30 秒 = 每天 2880 次上游请求，耗电且接近设备风控敏感量级）。 */
+    const val TICK_MS = 5 * 60_000L
 
     /**
      * 扫描候选时的「token 此刻还能用吗」判据收在 [TraeAuthApi.tokenUsable]：
@@ -190,9 +191,9 @@ object CreditMonitor {
         prefs(ctx).edit().putLong(KEY_THRESHOLD, value.coerceAtLeast(0L)).apply()
     }
 
-    /** 临期优先：开启后，别的账号有积分快到期时会主动切过去先花掉。 */
+    /** 临期优先：开启后，别的账号有积分快到期时会主动切过去先花掉。默认关（主动切号会打断上游缓存）。 */
     fun isExpiryFirstEnabled(ctx: Context): Boolean =
-        prefs(ctx).getBoolean(KEY_EXPIRY_FIRST, true)
+        prefs(ctx).getBoolean(KEY_EXPIRY_FIRST, false)
 
     fun setExpiryFirstEnabled(ctx: Context, enabled: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_EXPIRY_FIRST, enabled).apply()
@@ -234,7 +235,7 @@ object CreditMonitor {
 
     fun resetExpiryDefaults(ctx: Context) {
         prefs(ctx).edit()
-            .putBoolean(KEY_EXPIRY_FIRST, true)
+            .putBoolean(KEY_EXPIRY_FIRST, false)
             .putLong(KEY_EXPIRY_WINDOW_H, DEFAULT_EXPIRY_WINDOW_HOURS)
             .putLong(KEY_EXPIRY_MIN, DEFAULT_EXPIRY_MIN_AMOUNT)
             .putLong(KEY_EXPIRY_COOLDOWN_MIN, DEFAULT_EXPIRY_COOLDOWN_MIN)
@@ -825,6 +826,7 @@ object CreditMonitor {
      * （区域不支持 / 非 2xx / 字段缺失 / 异常），把它当 0 会让一次超时把好好的账号切走。
      */
     fun selfCheck() {
+        check(TICK_MS == 5 * 60_000L) { "自检失败：积分轮询间隔应为 5 分钟（防高频上游请求）" }
         check(!shouldSwitch(null, 100, true)) { "自检失败：余额未知（null）不得触发换号" }
         check(shouldSwitch(100, 100, true)) { "自检失败：余额等于阈值应触发换号" }
         check(!shouldSwitch(101, 100, true)) { "自检失败：余额高于阈值不得触发换号" }
