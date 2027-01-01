@@ -2916,17 +2916,6 @@ class MainActivity : Activity() {
                 Gateway.setFailoverEnabled(this@MainActivity, next)
                 toast(if (next) "失败后自动换号已开启" else "失败后自动换号已关闭")
             }, top(Tokens.SPACE_2))
-            val lanOn = Gateway.isLanEnabled(this@MainActivity)
-            addView(toggleRow("允许局域网访问", "默认开启（监听 0.0.0.0，同网段设备可用本地 Key 访问）；关闭后仅监听 127.0.0.1（仅本机可用）", lanOn) {
-                val next = !Gateway.isLanEnabled(this@MainActivity)
-                Gateway.setLanEnabled(this@MainActivity, next)
-                if (Gateway.isRunning) {
-                    GatewayService.restart(this@MainActivity)
-                    toast(if (next) "已允许局域网访问，正在重启网关…" else "已改为仅本机访问，正在重启网关…")
-                } else {
-                    toast(if (next) "已允许局域网访问（启动后生效）" else "已改为仅本机访问（启动后生效）")
-                }
-            }, top(Tokens.SPACE_2))
         })
 
         // ---- 备份 ----

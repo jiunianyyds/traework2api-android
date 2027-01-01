@@ -19,10 +19,10 @@ import kotlin.concurrent.thread
  *   - GET  /v1/models → 返回静态模型表
  *   - GET  /healthz   → ok
  */
-class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
+class LocalFakeServer(initialApiKey: String) {
 
-    /** 实际监听地址：默认 127.0.0.1（仅本机），只有用户显式开启局域网访问才绑 0.0.0.0。 */
-    internal val bindHost: String = if (bindLan) "0.0.0.0" else "127.0.0.1"
+    /** 实际监听地址：固定 0.0.0.0（同网段设备可用本地 Key 访问；不提供关闭开关）。 */
+    internal val bindHost: String = "0.0.0.0"
 
     /**
      * 本地鉴权 key。**可变**：用户点「刷新 API Key」后立即换新，不重启服务
@@ -203,9 +203,8 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
             }
             check(classifyUpstreamError("cancelled") == UpstreamAction.FAIL_FAST) { "自检失败：取消不应换号" }
             check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
-            check(LocalFakeServer("sk-test").bindHost == "127.0.0.1" &&
-                LocalFakeServer("sk-test", bindLan = true).bindHost == "0.0.0.0") {
-                "自检失败：bindLan=false 时应仅监听 127.0.0.1，bindLan=true 时才绑 0.0.0.0"
+            check(LocalFakeServer("sk-test").bindHost == "0.0.0.0") {
+                "自检失败：网关应监听 0.0.0.0"
             }
             check(streamFailure("agent:4011") == (429 to "rate_limit") &&
                 streamFailure("agent:4011_denied") == (403 to "access_denied") &&
