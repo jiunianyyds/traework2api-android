@@ -45,9 +45,11 @@ internal object TraeAgentV5Upstream {
     private const val UPLOAD_URL_PATH = "/api/ide/v1/get_resource_upload_url"
     private const val COMMIT_UPLOAD_PATH = "/api/ide/v1/commit_resource_upload_result"
 
-    private const val IDE_VERSION = "3.4.38"
-    private const val IDE_CODE = "20261216"
+    private const val IDE_VERSION = "3.4.44"
+    private const val IDE_CODE = "20261222"
     private const val AGENT_TYPE = "solo_agent_remote"
+    private const val AGENT_TYPE_LITE = "solo_agent_lite"
+    private const val AGENT_TYPE_SOLO = "solo_agent"
     private const val MODE_TYPE = 2
     private const val MCP_SERVER = "local"
     private const val TOOL_PREFIX = "mcp_local_"
@@ -58,8 +60,28 @@ internal object TraeAgentV5Upstream {
     private const val MAX_SESSIONS = 48
     private const val MAX_HISTORY_ITEMS = 40
     private const val MAX_HISTORY_CHARS = 120_000
-    internal const val INPUT_TOKEN_BUDGET = 150_000
+    internal const val INPUT_TOKEN_BUDGET = 180_000
     internal const val EMERGENCY_INPUT_TOKEN_BUDGET = 100_000
+
+    /** V5 可切换的 agent_type / mode_type 组合；默认先走已实测的 remote+2，遇参数拒绝再降级并记住胜出组合。 */
+    internal data class V5Variant(val agentType: String, val modeType: Int) {
+        val key: String get() = "$agentType|$modeType"
+    }
+    private val V5_DEFAULT_VARIANT = V5Variant(AGENT_TYPE, MODE_TYPE)
+    private val V5_VARIANTS = listOf(
+        V5_DEFAULT_VARIANT,
+        V5Variant(AGENT_TYPE, 0),
+        V5Variant(AGENT_TYPE_LITE, 0),
+        V5Variant(AGENT_TYPE_SOLO, 0),
+    )
+    private val variantWinners = ConcurrentHashMap<String, String>()
+
+    internal fun variantCacheKey(model: String, hasTools: Boolean): String = "$model|${if (hasTools) "t" else "n"}"
+
+    internal fun variantOrder(cachedKey: String?): List<V5Variant> {
+        val cached = V5_VARIANTS.firstOrNull { it.key == cachedKey } ?: return V5_VARIANTS
+        return listOf(cached) + V5_VARIANTS.filter { it.key != cached.key }
+    }
     private const val PROMPT_RESERVE_TOKENS = 512
     private const val MIN_FRESH_PROMPT_TOKENS = 256
     private const val OMITTED_NOTE = "[Earlier messages were omitted to fit the context window.]\n"
@@ -784,7 +806,7 @@ internal object TraeAgentV5Upstream {
         val target = UUID.randomUUID().toString().replace("-", "") + "_${w}x${h}.trae"
         val upBody = JSONObject().put("targets", JSONArray().put(target)).put("biz_type", "image")
             .put("scale_param", JSONObject().put("width", w).put("height", h))
-        val upReq = baseIdentityHeaders(Request.Builder(), token, uid, "Trae/3.4.38")
+        val upReq = baseIdentityHeaders(Request.Builder(), token, uid, "Trae/$IDE_VERSION")
             .url("$HOST$UPLOAD_URL_PATH")
             .header("X-Ide-Function", "chat_v3")
             .header("X-Request-Id", UUID.randomUUID().toString())
@@ -1014,9 +1036,10 @@ internal object TraeAgentV5Upstream {
     internal fun buildV5Fresh(
         model: String, promptText: String, imageIds: List<String>, caps: JSONObject?, sysText: String,
         conv: String, umId: String, arId: String,
+        agentType: String = AGENT_TYPE, modeType: Int = MODE_TYPE,
     ): JSONObject {
-        val agent = JSONObject().put("agent_type", AGENT_TYPE).put("config_name", model)
-            .put("model_name", model).put("mode_type", MODE_TYPE)
+        val agent = JSONObject().put("agent_type", agentType).put("config_name", model)
+            .put("model_name", model).put("mode_type", modeType)
         val rc = JSONObject().put("agent", agent)
         if (caps != null) rc.put("capabilities", caps)
         if (sysText.isNotBlank()) {
@@ -1508,18 +1531,18 @@ internal object TraeAgentV5Upstream {
     internal fun isContextRebuildErr(err: String?, recovery: String): Boolean =
         recovery == "rebuild_context" || err in setOf(
             "agent:5100010", "agent:5100013", "agent:5100012", "agent:4026", "agent:compaction_required",
-            "agent:missing_history", "agent:context_too_long",
+            "agent:missing_history", "agent:context_too_long", "agent:4001", "agent:4044",
         )
 
     internal fun isContextTooLongErr(err: String?): Boolean =
-        err in setOf("agent:context_too_long", "agent:4026", "agent:compaction_required")
+        err in setOf("agent:context_too_long", "agent:4026", "agent:compaction_required", "agent:4044")
 
     /** 是否允许在 V5 预输出失败后回退到 V3+Helios（同号、单次、绝不回 llm_utils_chat）。 */
     internal fun shouldFallbackV5ToV3(err: String?): Boolean {
         if (err == null || err == "cancelled") return false
         return err in setOf(
             "agent:4011", "agent:4011_denied", "agent:silent", "agent:stalled", "agent:interrupted", "interrupted",
-            "agent:empty", "agent:unfinished", "agent:http:502", "agent:http:503", "agent:http:504",
+            "agent:empty", "agent:unfinished", "agent:http:404", "agent:http:502", "agent:http:503", "agent:http:504",
             "agent:http:500", "agent:http:408", "agent:http:409", "agent:5900000", "agent:5900002",
             "agent:5200000", "agent:5100010", "agent:5100013", "agent:tool_loop",
         ) || (err.startsWith("agent:exception:") && err.substringAfterLast(':') in IO_RETRY_NAMES)
@@ -1624,6 +1647,9 @@ internal object TraeAgentV5Upstream {
         val chain = messageChain(messages)
         val plan = planV5Request(messages, chain, S.snapshot())
         var freshTranscript = plan.kind == V5Plan.FRESH
+        val variantKey = variantCacheKey(model, pack.declared.isNotEmpty())
+        val variants = variantOrder(variantWinners[variantKey])
+        var variantIdx = 0
         imageUrlsError(currentTurnImageUrls(messages, if (freshTranscript) V5Plan.FRESH else plan.kind, plan.tailStart))?.let { code ->
             Log.w(TAG, "image rejected code=$code")
             settle(null, code); return
@@ -1704,8 +1730,9 @@ internal object TraeAgentV5Upstream {
                     inputBudget = contextBudget,
                 )
                 if (freshPrompt == null) { finishWithError("agent:context_too_long"); return }
+                val v = variants[variantIdx]
                 body = buildV5Fresh(model, freshPrompt, pendingImages ?: emptyList(), pack.caps, sysText,
-                    S.conversationId, roundUm, S.agentRunId)
+                    S.conversationId, roundUm, S.agentRunId, v.agentType, v.modeType)
             } else if (pendingReaskPrompt != null) {
                 val prompt = pendingReaskPrompt!!
                 pendingReaskPrompt = null
@@ -1772,6 +1799,16 @@ internal object TraeAgentV5Upstream {
                 val e = gen.err
                 if (e == "cancelled" || cancel?.isCancelled == true) { settle(null, "cancelled"); return }
                 when {
+                    (e == "agent:5900000" || e == "agent:4001" || e == "agent:http:400") &&
+                        !emittedChoices && emittedText == 0L && variantIdx + 1 < variants.size -> {
+                        // 参数/模式不被该模型接受：按候选表降级 mode_type / agent_type 重试，成功后记住胜出组合。
+                        variantIdx++
+                        S.resetContext()
+                        freshTranscript = true
+                        pendingImages = null
+                        pendingReaskPrompt = null
+                        continue
+                    }
                     isContextBusyErr(e, gen.recovery) && emittedText == 0L -> {
                         if (busyRetries < 2 && S.contextId.isNotEmpty()) {
                             val waitMs = if (busyRetries == 0) 2_000L else 4_000L
@@ -1835,6 +1872,7 @@ internal object TraeAgentV5Upstream {
             val r = gen.round ?: run { finishWithError("interrupted"); return }
             if (r.contextId.isNotEmpty()) S.contextId = r.contextId
             if (S.contextId.isEmpty()) { finishWithError("interrupted"); return }
+            variantWinners[variantKey] = variants[variantIdx].key
             mergeRoundUsage(totalUsage, r.usage)
 
             // 上下文存活的锚点推进：记录本次请求完整 messages 链哈希与长度。
@@ -2124,6 +2162,20 @@ internal object TraeAgentV5Upstream {
             .getJSONArray("raw_rules").getJSONObject(0).getString("content") == "SYS_RULE" &&
             fb.getJSONObject("run_context").getJSONObject("agent").optInt("mode_type") == 2 &&
             fb.getJSONObject("run_context").getJSONObject("agent").optString("agent_type") == "solo_agent_remote") { "自检失败：V5 fresh body 结构" }
+        val fbLite = buildV5Fresh("m", "prompt", emptyList(), null, "", "c".repeat(24), "m_abc", "ar-1",
+            agentType = "solo_agent_lite", modeType = 0)
+        check(fbLite.getJSONObject("run_context").getJSONObject("agent").optInt("mode_type") == 0 &&
+            fbLite.getJSONObject("run_context").getJSONObject("agent").optString("agent_type") == "solo_agent_lite") {
+            "自检失败：V5 变体参数未写入 fresh body"
+        }
+        val defaultVariants = variantOrder(null)
+        val cachedVariants = variantOrder("solo_agent_remote|0")
+        check(defaultVariants.first().key == "solo_agent_remote|2" && defaultVariants.size == 4 &&
+            cachedVariants.first().key == "solo_agent_remote|0" && cachedVariants.map { it.key }.toSet() == defaultVariants.map { it.key }.toSet() &&
+            variantCacheKey("m", true) == "m|t" && variantCacheKey("m", false) == "m|n" &&
+            INPUT_TOKEN_BUDGET == 180_000 && EMERGENCY_INPUT_TOKEN_BUDGET == 100_000) {
+            "自检失败：V5 参数变体顺序/缓存键/预算常量"
+        }
         val cb = buildV5Cont("ctx_1", hist, "m_abc", "c".repeat(24), "ar-1", toolResults = JSONArray().put(toolResultEntry("tc1", "DeferExecuteTool", "晴")))
         check(cb.optBoolean("after_compaction") && !cb.has("run_context") && cb.getJSONObject("input").getJSONObject("tool_results")
             .getJSONArray("results").getJSONObject(0).optString("tool_name") == "DeferExecuteTool") { "自检失败：V5 续接 body 结构" }
@@ -2142,10 +2194,13 @@ internal object TraeAgentV5Upstream {
         check(TraeAgentV3Upstream.classifyHttpError(400, "{\"code\":400,\"message\":\"access_rejected [U001]\"}") == "agent:context_too_long")
         check(isContextBusyErr("agent:5200000", "") && isContextBusyErr(null, "retry_request"))
         check(isContextRebuildErr("agent:5100010", "") && isContextRebuildErr("agent:5100013", "") &&
-            isContextRebuildErr("agent:context_too_long", "") && isContextRebuildErr(null, "rebuild_context"))
-        check(isContextTooLongErr("agent:context_too_long") && isContextTooLongErr("agent:4026") && isContextTooLongErr("agent:compaction_required"))
+            isContextRebuildErr("agent:context_too_long", "") && isContextRebuildErr(null, "rebuild_context") &&
+            isContextRebuildErr("agent:4001", "") && isContextRebuildErr("agent:4044", ""))
+        check(isContextTooLongErr("agent:context_too_long") && isContextTooLongErr("agent:4026") &&
+            isContextTooLongErr("agent:compaction_required") && isContextTooLongErr("agent:4044"))
         check(shouldFallbackV5ToV3("agent:4011") && shouldFallbackV5ToV3("agent:4011_denied") &&
-            shouldFallbackV5ToV3("agent:silent") && shouldFallbackV5ToV3("agent:http:503"))
+            shouldFallbackV5ToV3("agent:silent") && shouldFallbackV5ToV3("agent:http:503") &&
+            shouldFallbackV5ToV3("agent:http:404"))
         check(!shouldFallbackV5ToV3("cancelled") && !shouldFallbackV5ToV3("agent:4008") && !shouldFallbackV5ToV3("agent:access_rejected") &&
             !shouldFallbackV5ToV3("agent:content_security") && !shouldFallbackV5ToV3("agent:image_remote") &&
             !shouldFallbackV5ToV3("agent:context_too_long") && !shouldFallbackV5ToV3("agent:4026"))
@@ -2213,5 +2268,6 @@ internal object TraeAgentV5Upstream {
         }
 
         synchronized(sessionsLock) { check(sessions.isEmpty()) { "自检失败：自检不应污染会话缓存" } }
+        check(variantWinners.isEmpty()) { "自检失败：自检不应污染参数变体缓存" }
     }
 }

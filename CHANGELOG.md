@@ -3,6 +3,14 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.91] - 2027-01-01
+`versionName` 0.4.90 → **0.4.91**、`versionCode` 94 → **95**。
+
+1. **V5 参数自适应**（`TraeAgentV5Upstream.kt`）：V5 请求头升到 Trae CN 3.4.44（`20261222`）；遇 `5900000` / `4001` / HTTP 400 且尚未输出 choices 时，按候选表 `solo_agent_remote+mode_type=2` → `solo_agent_remote+0` → `solo_agent_lite+0` → `solo_agent+0` 依次降级重试，成功后把胜出组合按 `model|hasTools` 记在进程内，避免非 Max 模型或参数不兼容时每次都掉 V3；候选顺序与缓存键自检新增断言。
+2. **V5 上下文与回退补齐**（`TraeAgentV5Upstream.kt`）：输入 token 预算 `150000 → 180000`（对齐 magpie 180k；紧急重建预算保持 100000）；`agent:4001`、`agent:4044` 纳入上下文重建一次，`agent:4044` 同时归为上下文过长（触发 100k 紧急预算）；`agent:http:404` 纳入单次 V3 兜底。
+3. **V3 请求体只保留一份 prompt**（`TraeAgentV3Upstream.kt`）：旧请求体把 prompt 同时塞进顶层 `query`、`user_input.messages[0].text_content`、`user_input.query`、`variables.raw_input`、`variables.input` 共 5 份，经加密+Base64 后容易顶过上游约 515KB 的体积门（`403 U002`）。现只保留 `render_context.variables.input` 一份，`query`、`user_input.messages`/`user_input.query`、`variables.raw_input` 全部置空（对齐 star-power0/Trae2api-cn 12-30 修复）；V3 字节预算暂维持 112KB 保守值。
+4. **验证与产物**：`build-apk.ps1` 成功；MuMu Android 12 覆盖安装 0.4.91 冷启动日志 `TraeUpstream: 上游自检全部通过`（含新变体顺序/缓存键/180k 预算/4001/4044/404 分类断言），无 FATAL；CN 真号实测 `deepseek-v4.1-flash-1214`、`kimi-k3.2-flash`、`doubao-seed-2.2-turbo` 在 3.4.44 下均 V5 200（非流式/流式含 `[DONE]`）。为验证 V3 单份 prompt，临时构建探针版把 V5 首候选强制为 `solo_agent(0)`：V5 实测 `4011_denied` 后成功回落 V3，返回 200 `OK`（V3 时间戳 id、`prompt_tokens=1489`），确认上游接受空 `query/user_input/raw_input` 的新请求体；随后已恢复正式候选表并重测 V5 200。APK：`out/TraeWork2API-0.4.91-debug.apk`（2640115 字节，SHA-256 `7168B2A7D54C3E16C29E65F8A403BF8576A844E0E587862C529B223EAE71CFE2`）。未推送 GitHub。
+
 ## [0.4.90] - 2026-12-30
 `versionName` 0.4.89 → **0.4.90**、`versionCode` 93 → **94**。
 

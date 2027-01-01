@@ -34,9 +34,9 @@ internal object TraeAgentV3Upstream {
     /** V3 create_agent_task 的 prompt token 预算：上游存在约 128k token 的规模门，留足估算余量取 100k。 */
     internal const val INPUT_TOKEN_BUDGET = 100_000
     /**
-     * V3 prompt 的 UTF-8 字节预算：请求体里 prompt 会被 query/user_input/render_context 多份内嵌，
-     * 实测单份 UTF-8 超过约 128KB（整包约 515KB）即 403 U002（43k 汉字≈129KB 通过、44k 失败；100k ASCII 通过、140k 失败）。
-     * 留余量取 112KB，统一兜住字节门与 token 门。
+     * V3 prompt 的 UTF-8 字节预算（保守值）：旧版把 prompt 在 query/user_input/variables 里
+     * 重复内嵌 5 份，实测整包约 515KB 即 403 U002；0.4.91 起只保留 variables.input 一份，
+     * 请求体大幅缩小，此预算先维持 112KB 兜底并留待后续真号实测再放宽。
      */
     internal const val PROMPT_BYTE_BUDGET = 112_000
     /** create_agent_task 的 available_tool_list 至少 10 项才过准入（2026-12-26 起），统一补到 16 槽。 */
@@ -406,7 +406,7 @@ internal object TraeAgentV3Upstream {
             .put("skills_dir", JSONObject.NULL).put("vm_session_base_dir", JSONObject.NULL).put("work_dir", JSONObject.NULL)
             .put("upload_dir", JSONObject.NULL).put("design_libraries_dir", JSONObject.NULL)
             .put("enable_terminal_tool", JSONObject.NULL).put("enable_plan_mode", JSONObject.NULL).put("language", "")
-            .put("raw_input", flat.prompt).put("input", flat.prompt).put("doc_type", "")
+            .put("raw_input", "").put("input", flat.prompt).put("doc_type", "")
             .put("sandbox_mode_enabled", "true").put("sandbox_filesystem_config", "")
             .put("sandbox_network_config", JSONObject.NULL).put("ralph_loop_context", JSONObject.NULL)
             .put("is_scheduled_task", JSONObject.NULL)
@@ -435,8 +435,6 @@ internal object TraeAgentV3Upstream {
         val first = prepared.optJSONArray("messages")?.optJSONObject(0)?.toString().orEmpty()
         val basis = if (explicitSession.isNotEmpty()) "agent-v3-session|$uid|$explicitSession"
         else "agent-v3-first|$uid|${flat.firstUser.ifEmpty { first }}"
-        val query = JSONArray().put(JSONObject().put("type", "text")
-            .put("data", JSONObject().put("content", prompt))).toString()
         val rawRules = if (flat.system.isEmpty()) JSONArray() else JSONArray().put(JSONObject()
             .put("file_path", "SYSTEM_INSTRUCTIONS.md").put("content", flat.system).put("rule_type", "always_apply"))
         val body = JSONObject()
@@ -448,10 +446,11 @@ internal object TraeAgentV3Upstream {
             .put("mode_type", 2).put("is_solo_mode", true).put("session_type", "side_chat")
             .put("permission_profile_id", "auto_approval")
             .put("extra", JSONObject().put("auth_token", token).put("user_scope", "marscode"))
-            .put("query", query)
+            // prompt 只在 render_context.variables.input 内嵌一份（2026-12-30 社区实测：query/user_input
+            // 再重复 4 份会把整包顶过上游体积门 403 U002，star-power0/Trae2api-cn 已同样改单份）。
+            .put("query", "")
             .put("user_input", JSONObject().put("id", randomId())
-                .put("messages", JSONArray().put(JSONObject().put("type", "text").put("text_content", prompt)))
-                .put("query", query))
+                .put("messages", JSONArray()).put("query", ""))
             .put("history_id_list", JSONArray()).put("missing_history", JSONObject.NULL)
             .put("available_tool_list", availableToolList(tools)).put("mcp_tool_list", tools.list).put("mcp_tool_name", tools.names)
             .put("render_context", JSONObject().put("variables", variables(deviceId, model, flat.copy(prompt = prompt), now).toString())
@@ -1006,13 +1005,14 @@ internal object TraeAgentV3Upstream {
             "Only these can be run in this conversation. Call a listed tool by its listed name, as client_<name>, or through run_mcp with server_name \"client\" and tool_name set to a listed name. Do not call any other tool, even if an earlier turn made one."
         val vars = JSONObject(body.getJSONObject("render_context").getString("variables"))
         check(vars.getString("powered_by") == "glm-5-max" && vars.getString("custom_agent_prompt") == flat.system &&
-            vars.getString("input") == toolPrompt && vars.getString("raw_input") == toolPrompt &&
-            JSONArray(body.getString("query")).getJSONObject(0).getJSONObject("data").getString("content") == toolPrompt &&
-            body.getJSONObject("user_input").getJSONArray("messages").getJSONObject(0).getString("text_content") == toolPrompt &&
+            vars.getString("input") == toolPrompt && vars.get("raw_input") == "" &&
+            body.getString("query") == "" &&
+            body.getJSONObject("user_input").getJSONArray("messages").length() == 0 &&
+            body.getJSONObject("user_input").getString("query") == "" &&
             vars.getString("unique_user_id") == body.getString("device_id") &&
             vars.getString("date") == "1970-01-01" && vars.getString("current_time") == "19700101 00:00:00, Thursday" &&
             vars.getInt("max_terminals_count") == 5 && vars.has("ralph_loop_context")) {
-            "自检失败：agent-v3 render variables"
+            "自检失败：agent-v3 prompt 只保留 variables.input 一份，render variables"
         }
         val second = buildTask(prepared, "jwt", "u-1", Date(0), { "id-${nextId++}" })!!
         check(second.body.getString("conversation_id") == body.getString("conversation_id") &&
