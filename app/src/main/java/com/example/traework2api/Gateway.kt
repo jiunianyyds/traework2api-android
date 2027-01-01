@@ -17,10 +17,10 @@ object Gateway {
     private const val PREFS = "traework2api_prefs"
     private const val KEY_TEMP_SELECT = "route_temp_select_enabled"
     private const val KEY_FAILOVER = "route_failover_enabled"
-    /** 局域网访问开关：默认关 = 只监听 127.0.0.1（仅本机回环，减少同网段暴露面）。 */
+    /** 局域网访问开关：默认开 = 监听 0.0.0.0（同网段设备可用本地 Key 访问）；可手动关闭改为仅 127.0.0.1。 */
     private const val KEY_LAN_ACCESS = "route_lan_access_enabled"
     private const val ROUTE_SWITCH_DEFAULT = false
-    private const val LAN_ACCESS_DEFAULT = false
+    private const val LAN_ACCESS_DEFAULT = true
 
     /**
      * 串行化「取凭证 + 续期」。refresh token 是**轮换**的：并发续期会让先换到的那个失效。
@@ -113,7 +113,7 @@ object Gateway {
         routePrefs(ctx).edit().putBoolean(KEY_FAILOVER, enabled).apply()
     }
 
-    /** 是否允许局域网/同网段设备访问本地网关（监听 0.0.0.0）。默认关，仅监听 127.0.0.1。 */
+    /** 是否允许局域网/同网段设备访问本地网关（监听 0.0.0.0）。默认开，可手动关闭改为仅监听 127.0.0.1。 */
     fun isLanEnabled(ctx: Context): Boolean =
         routePrefs(ctx).getBoolean(KEY_LAN_ACCESS, LAN_ACCESS_DEFAULT)
 
@@ -322,9 +322,9 @@ object Gateway {
             "自检失败：账号×模型 4011 冷却只应屏蔽该模型，不影响同账号其它模型"
         }
         CreditMonitor.clearModelCooldown(cnMeta.uid, coolModel)
-        check(!ROUTE_SWITCH_DEFAULT && !LAN_ACCESS_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER &&
+        check(!ROUTE_SWITCH_DEFAULT && LAN_ACCESS_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER &&
             KEY_LAN_ACCESS != KEY_FAILOVER && KEY_LAN_ACCESS != KEY_TEMP_SELECT) {
-            "自检失败：转发选号/局域网访问默认关闭且键名独立"
+            "自检失败：转发选号默认关闭、局域网访问默认开启且键名独立"
         }
         QueuePopup.selfCheck()
         KeepAliveReceiver.selfCheck()

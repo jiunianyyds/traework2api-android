@@ -205,7 +205,7 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
             check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
             check(LocalFakeServer("sk-test").bindHost == "127.0.0.1" &&
                 LocalFakeServer("sk-test", bindLan = true).bindHost == "0.0.0.0") {
-                "自检失败：网关默认必须仅监听 127.0.0.1，仅显式开启局域网访问才绑 0.0.0.0"
+                "自检失败：bindLan=false 时应仅监听 127.0.0.1，bindLan=true 时才绑 0.0.0.0"
             }
             check(streamFailure("agent:4011") == (429 to "rate_limit") &&
                 streamFailure("agent:4011_denied") == (403 to "access_denied") &&

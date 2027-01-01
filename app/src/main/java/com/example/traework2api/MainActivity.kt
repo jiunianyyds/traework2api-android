@@ -2917,7 +2917,7 @@ class MainActivity : Activity() {
                 toast(if (next) "失败后自动换号已开启" else "失败后自动换号已关闭")
             }, top(Tokens.SPACE_2))
             val lanOn = Gateway.isLanEnabled(this@MainActivity)
-            addView(toggleRow("允许局域网访问", "关闭时仅监听 127.0.0.1（仅本机可用）；开启后监听 0.0.0.0，同网段设备可用本地 Key 访问", lanOn) {
+            addView(toggleRow("允许局域网访问", "默认开启（监听 0.0.0.0，同网段设备可用本地 Key 访问）；关闭后仅监听 127.0.0.1（仅本机可用）", lanOn) {
                 val next = !Gateway.isLanEnabled(this@MainActivity)
                 Gateway.setLanEnabled(this@MainActivity, next)
                 if (Gateway.isRunning) {
@@ -3866,8 +3866,9 @@ class MainActivity : Activity() {
      * 为什么不选完文件直接导：用户从旧备份恢复时，最想知道的是"导进来会不会把现在能用的号弄坏"。
      * 预览把这件事摊开，而不是导完再告诉他"跳过 3 个"。
      */
-    /** 导入加密备份：输入密码 → 解密 → 走原有预览/勾选/导入流程。 */
+    /** 导入加密备份：输入密码 → 解密 → 走原有预览/勾选/导入流程；密码错误不关弹窗，可修改后重试。 */
     private fun promptImportPassword(envelopeText: String) {
+        var plainText: String? = null
         val edit = EditText(this).apply {
             hint = "输入备份密码"
             inputType = android.text.InputType.TYPE_CLASS_TEXT or
@@ -3876,16 +3877,26 @@ class MainActivity : Activity() {
         }
         confirmDialog(
             title = "输入备份密码",
-            message = "这是加密的账号备份，请输入导出时设置的密码。密码错误或文件损坏将无法导入。",
+            message = "这是加密的账号备份，请输入导出时设置的密码。\n" +
+                "密码错误或文件损坏将无法导入；密码错误不会关闭本窗口，可修改后重试。",
             okText = "解密",
             content = edit,
-            okGuard = {
-                if (edit.text.isNullOrEmpty()) { toast("请输入密码"); false } else true
+            okGuard = guard@{
+                val pwd = edit.text.toString()
+                if (pwd.isEmpty()) { toast("请输入密码"); return@guard false }
+                val result = runCatching { BackupCrypto.decrypt(envelopeText, pwd) }
+                val plain = result.getOrNull()
+                if (plain == null) {
+                    toast("解密失败：${result.exceptionOrNull()?.message ?: "密码错误或文件损坏"}")
+                    return@guard false
+                }
+                plainText = plain
+                true
             },
         ) {
-            val pwd = edit.text.toString()
-            val plain = runCatching { BackupCrypto.decrypt(envelopeText, pwd) }.getOrElse {
-                toast("解密失败：${it.message}")
+            val plain = plainText
+            if (plain == null) {
+                toast("解密失败，请重试")
                 return@confirmDialog
             }
             promptImportPreview(plain)
