@@ -120,6 +120,13 @@ class GatewayService : Service() {
             ctx.startService(Intent(ctx, GatewayService::class.java).setAction(ACTION_STOP))
         }
 
+        /** 停止后稍等再启动：用于切换监听范围（只本机/局域网）等需要重新 bind 端口的设置。 */
+        fun restart(ctx: Context) {
+            val app = ctx.applicationContext
+            stop(app)
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ start(app) }, 800L)
+        }
+
         /**
          * 前台服务通知渠道是否被用户关掉。
          *

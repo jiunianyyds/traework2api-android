@@ -17,7 +17,10 @@ object Gateway {
     private const val PREFS = "traework2api_prefs"
     private const val KEY_TEMP_SELECT = "route_temp_select_enabled"
     private const val KEY_FAILOVER = "route_failover_enabled"
+    /** 局域网访问开关：默认关 = 只监听 127.0.0.1（仅本机回环，减少同网段暴露面）。 */
+    private const val KEY_LAN_ACCESS = "route_lan_access_enabled"
     private const val ROUTE_SWITCH_DEFAULT = false
+    private const val LAN_ACCESS_DEFAULT = false
 
     /**
      * 串行化「取凭证 + 续期」。refresh token 是**轮换**的：并发续期会让先换到的那个失效。
@@ -110,6 +113,14 @@ object Gateway {
         routePrefs(ctx).edit().putBoolean(KEY_FAILOVER, enabled).apply()
     }
 
+    /** 是否允许局域网/同网段设备访问本地网关（监听 0.0.0.0）。默认关，仅监听 127.0.0.1。 */
+    fun isLanEnabled(ctx: Context): Boolean =
+        routePrefs(ctx).getBoolean(KEY_LAN_ACCESS, LAN_ACCESS_DEFAULT)
+
+    fun setLanEnabled(ctx: Context, enabled: Boolean) {
+        routePrefs(ctx).edit().putBoolean(KEY_LAN_ACCESS, enabled).apply()
+    }
+
     /** 自动选号候选：受支持区域（当前为国服）、未冷却、且不是"需重新登录"的死号。 */
     internal fun isChooserCandidate(ctx: Context, meta: TraeAuthStore.AccountMeta): Boolean =
         meta.region.isSupported && !CreditMonitor.isDemoted(meta.uid) &&
@@ -125,7 +136,7 @@ object Gateway {
         ModelsRepo.init(app)
         // 无 Activity 的服务进程也要清一次 0.4.74 遗留 DeviceProof 残留（幂等；账号/token 不动）。
         TraeAuthStore.cleanupLegacyDeviceProof(app)
-        val s = LocalFakeServer(apiKey(app))
+        val s = LocalFakeServer(apiKey(app), bindLan = isLanEnabled(app))
         s.usageRecorder = { model, uid, usage, ms, ok, err ->
             UsageStore.record(
                 app, model, uid,
@@ -267,7 +278,7 @@ object Gateway {
         // 积分监测线程随网关起停：只有网关在跑（才可能消耗积分）时它才有意义。
         // 注意它内部只做「锁内读本地 → 锁外发网络」，绝不在 tokenLock 内做网络请求。
         CreditMonitor.start(app)
-        android.util.Log.i(TAG, "网关已启动，端口 ${LocalFakeServer.PORT}")
+        android.util.Log.i(TAG, "网关已启动，${if (isLanEnabled(app)) "局域网可访问 0.0.0.0" else "仅本机 127.0.0.1"}:${LocalFakeServer.PORT}")
         return true
     }
 
@@ -302,8 +313,9 @@ object Gateway {
         check(listOf(sgMeta, cnMeta).filter { isChooserCandidate(ctx, it) } == listOf(cnMeta)) {
             "自检失败：国际服账号不得进入自动选号候选"
         }
-        check(!ROUTE_SWITCH_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER) {
-            "自检失败：转发选号两个开关默认关闭且键名独立"
+        check(!ROUTE_SWITCH_DEFAULT && !LAN_ACCESS_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER &&
+            KEY_LAN_ACCESS != KEY_FAILOVER && KEY_LAN_ACCESS != KEY_TEMP_SELECT) {
+            "自检失败：转发选号/局域网访问默认关闭且键名独立"
         }
         QueuePopup.selfCheck()
         KeepAliveReceiver.selfCheck()

@@ -63,8 +63,13 @@ object BatchCheckin {
 
     /** 账号间隔：上游按设备维度风控，连发容易撞 9074。 */
     private const val PER_ACCOUNT_DELAY_MS = 800L
-    /** 单个账号偶发 9074 时只重试一次，给频率窗口留一点时间；不无限重试。 */
-    private const val CHECKIN_9074_RETRY_DELAY_MS = 2_000L
+    /** 9074 退避：首次等 2s，之后 4s（最多重试 2 次，总等待 6s，不无限重试）。 */
+    private const val CHECKIN_9074_BASE_DELAY_MS = 2_000L
+    internal const val CHECKIN_9074_MAX_RETRIES = 2
+
+    /** 第 retryIndex 次重试（从 0 开始）前的等待时长：2s、4s 指数退避。 */
+    internal fun retry9074DelayMs(retryIndex: Int): Long =
+        CHECKIN_9074_BASE_DELAY_MS * (1L shl retryIndex.coerceIn(0, 10))
 
     /**
      * 触发时刻的随机抖动上限（秒）。
@@ -258,27 +263,33 @@ object BatchCheckin {
             existing.map { if (it.uid == single.uid) single else it }
         } else existing + single
 
-    /** 查签到状态；偶发 9074 时等待后重查一次（业务码=9074 才算频率限制，不把网络错误当限流）。 */
+    /** 查签到状态；偶发 9074 时按 2s→4s 指数退避重查（业务码=9074 才算频率限制，不把网络错误当限流）。 */
     private fun fetchCheckinWithRetry(
         token: String,
         uid: String,
         region: TraeRegion,
     ): TraeUpstream.CheckinLookup {
         var lookup = TraeUpstream.fetchCheckinLookup(token, uid, region)
-        if (lookup.status == null && lookup.code == 9074) {
-            Log.w(TAG, "账号 $uid 查询签到状态返回 9074，等待 ${CHECKIN_9074_RETRY_DELAY_MS}ms 重试")
-            Thread.sleep(CHECKIN_9074_RETRY_DELAY_MS)
+        var retry = 0
+        while (lookup.status == null && lookup.code == 9074 && retry < CHECKIN_9074_MAX_RETRIES) {
+            val delay = retry9074DelayMs(retry)
+            Log.w(TAG, "账号 $uid 查询签到状态返回 9074，等待 ${delay}ms 重试（${retry + 1}/$CHECKIN_9074_MAX_RETRIES）")
+            Thread.sleep(delay)
+            retry++
             lookup = TraeUpstream.fetchCheckinLookup(token, uid, region)
         }
         return lookup
     }
 
-    /** 执行 claim；偶发 9074 时等待后只重试一次。 */
+    /** 执行 claim；偶发 9074 时按 2s→4s 指数退避重试（最多 2 次）。 */
     private fun claimWithRetry(token: String, uid: String, region: TraeRegion): Int? {
         var code = TraeUpstream.claimCheckin(token, uid, region)
-        if (code == 9074) {
-            Log.w(TAG, "账号 $uid 签到返回 9074，等待 ${CHECKIN_9074_RETRY_DELAY_MS}ms 重试")
-            Thread.sleep(CHECKIN_9074_RETRY_DELAY_MS)
+        var retry = 0
+        while (code == 9074 && retry < CHECKIN_9074_MAX_RETRIES) {
+            val delay = retry9074DelayMs(retry)
+            Log.w(TAG, "账号 $uid 签到返回 9074，等待 ${delay}ms 重试（${retry + 1}/$CHECKIN_9074_MAX_RETRIES）")
+            Thread.sleep(delay)
+            retry++
             code = TraeUpstream.claimCheckin(token, uid, region)
         }
         return code
@@ -326,7 +337,7 @@ object BatchCheckin {
                     PerAccount(meta.uid, name, "already", after.credits, "")
                 code == null -> PerAccount(meta.uid, name, "fail", -1, "网络不通，签到请求未送达")
                 code == 9074 -> PerAccount(meta.uid, name, "fail", -1,
-                    "上游判定操作过于频繁（9074），已自动重试一次，请稍后重试")
+                    "上游判定操作过于频繁（9074），已按退避自动重试，请稍后重试")
                 else -> PerAccount(meta.uid, name, "fail", -1, "签到未生效（code=$code）")
             }
         } catch (e: Exception) {
@@ -483,6 +494,8 @@ object BatchCheckin {
         // 过期判据与 TraeAuthApi 同一套约定（未知=过期 → 才会走续期而不是盲用）。
         // 用**同一个函数**而不是本地副本：副本改了这边不改，会出现"这里判过期、那边判有效"。
         check(TraeAuthApi.expiredWithin(0L, 3600)) { "自检失败：exp=0 应判为过期" }
+        check(retry9074DelayMs(0) == 2_000L && retry9074DelayMs(1) == 4_000L &&
+            CHECKIN_9074_MAX_RETRIES == 2) { "自检失败：9074 退避应为 2s→4s、最多重试 2 次" }
         check(TraeAuthApi.expiredWithin(null, 3600)) { "自检失败：exp=null 应判为过期" }
         check(!TraeAuthApi.expiredWithin((System.currentTimeMillis() / 1000) + 7200, 3600)) {
             "自检失败：远未来 exp 不应判为过期"

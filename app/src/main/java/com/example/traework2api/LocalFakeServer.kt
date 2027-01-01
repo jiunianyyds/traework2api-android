@@ -12,14 +12,17 @@ import kotlin.concurrent.thread
 /**
  * 阶段2第3步：本地 OpenAI 兼容服务。
  *
- * 在 0.0.0.0:PORT 起一个 HTTPServer：
+ * 默认只监听 127.0.0.1:PORT（仅本机回环）；用户在设置里手动开启「允许局域网访问」后才监听 0.0.0.0:PORT：
  *   - 鉴权：Authorization: Bearer <apiKey>（本地 key，与上游 access_token 是两套）
  *   - POST /v1/chat/completions → 由 [credProvider] 取当下有效凭证转发（流式）；
  *     取不到（未登录/无可用账号）则返回固定假回复
  *   - GET  /v1/models → 返回静态模型表
  *   - GET  /healthz   → ok
  */
-class LocalFakeServer(initialApiKey: String) {
+class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
+
+    /** 实际监听地址：默认 127.0.0.1（仅本机），只有用户显式开启局域网访问才绑 0.0.0.0。 */
+    internal val bindHost: String = if (bindLan) "0.0.0.0" else "127.0.0.1"
 
     /**
      * 本地鉴权 key。**可变**：用户点「刷新 API Key」后立即换新，不重启服务
@@ -199,6 +202,10 @@ class LocalFakeServer(initialApiKey: String) {
             }
             check(classifyUpstreamError("cancelled") == UpstreamAction.FAIL_FAST) { "自检失败：取消不应换号" }
             check(shouldRejectAllCooling(2, 0)) { "自检失败：有账号且可用数为 0 应判全冷却" }
+            check(LocalFakeServer("sk-test").bindHost == "127.0.0.1" &&
+                LocalFakeServer("sk-test", bindLan = true).bindHost == "0.0.0.0") {
+                "自检失败：网关默认必须仅监听 127.0.0.1，仅显式开启局域网访问才绑 0.0.0.0"
+            }
             check(streamFailure("agent:4011") == (429 to "rate_limit") &&
                 streamFailure("agent:4011_denied") == (403 to "access_denied") &&
                 streamFailure("agent:context_too_long") == (400 to "invalid_request_error") &&
@@ -752,15 +759,15 @@ class LocalFakeServer(initialApiKey: String) {
     fun start() {
         if (running.get()) return
         // bind 失败会在这里抛，此时还没有任何状态被改动
-        val ss = ServerSocket(PORT, 50, java.net.InetAddress.getByName("0.0.0.0"))
+        val ss = ServerSocket(PORT, 50, java.net.InetAddress.getByName(bindHost))
         server = ss
         running.set(true)
         acceptThread = thread(name = "LocalFakeServer-accept", isDaemon = true) {
             while (running.get()) {
                 try {
                     val client = ss.accept()
-                    // 单个连接必须**受管辖**：无上限时局域网内几百条连接就能把线程栈 + 堆打满
-                    // （服务监听 0.0.0.0，任何同网段设备都到得了）。32 远超正常客户端用量
+                    // 单个连接必须**受管辖**：无上限时局域网内几百条连接（开启局域网访问时）
+                    // 就能把线程栈 + 堆打满。32 远超正常客户端用量
                     // （Chatbox 并行几条），超了就排队等前面释放。
                     // ponytail: 用信号量而非线程池 —— 少了拒绝策略/队列语义的复杂度，
                     // 反正是本地服务，排队比拒绝更友好。真要限速再换 ThreadPoolExecutor。
