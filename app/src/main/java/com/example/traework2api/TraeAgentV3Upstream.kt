@@ -82,20 +82,25 @@ internal object TraeAgentV3Upstream {
     internal fun eligible(prepared: JSONObject, token: String, uid: String, region: TraeRegion): Boolean =
         region == TraeRegion.CN && uid.isNotBlank() && !isSaasToken(token) && flatten(prepared.optJSONArray("messages")) != null
 
-    private fun preferenceKey(region: TraeRegion, uid: String) = "${region.agentHost}\u0000$uid"
+    private fun preferenceKey(region: TraeRegion, uid: String, model: String = "") =
+        "${region.agentHost}\u0000$uid\u0000$model"
 
-    internal fun preferenceActive(region: TraeRegion, uid: String, now: Long = SystemClock.elapsedRealtime()): Boolean {
-        val at = preference[preferenceKey(region, uid)] ?: return false
+    internal fun preferenceActive(
+        region: TraeRegion, uid: String, now: Long = SystemClock.elapsedRealtime(), model: String = "",
+    ): Boolean {
+        val at = preference[preferenceKey(region, uid, model)] ?: return false
         val age = now - at
         return age >= 0 && age < PREFERENCE_MS
     }
 
-    internal fun markSuccess(region: TraeRegion, uid: String, now: Long = SystemClock.elapsedRealtime()) {
-        preference[preferenceKey(region, uid)] = now
+    internal fun markSuccess(
+        region: TraeRegion, uid: String, now: Long = SystemClock.elapsedRealtime(), model: String = "",
+    ) {
+        preference[preferenceKey(region, uid, model)] = now
     }
 
-    internal fun clearPreference(region: TraeRegion, uid: String) {
-        preference.remove(preferenceKey(region, uid))
+    internal fun clearPreference(region: TraeRegion, uid: String, model: String = "") {
+        preference.remove(preferenceKey(region, uid, model))
     }
 
     internal fun saltFor(basis: String): Long = conversationSalts[basis] ?: 0L
@@ -1221,13 +1226,20 @@ internal object TraeAgentV3Upstream {
 
         val uid = "pref-self-check"
         clearPreference(TraeRegion.CN, uid)
+        clearPreference(TraeRegion.CN, uid, model = "m1")
+        clearPreference(TraeRegion.CN, uid, model = "m2")
         markSuccess(TraeRegion.CN, uid, 10_000L)
+        markSuccess(TraeRegion.CN, uid, 10_000L, model = "m1")
         check(preferenceActive(TraeRegion.CN, uid, 10_000L + PREFERENCE_MS - 1) &&
+            preferenceActive(TraeRegion.CN, uid, 10_000L + PREFERENCE_MS - 1, model = "m1") &&
+            !preferenceActive(TraeRegion.CN, uid, 10_000L + PREFERENCE_MS - 1, model = "m2") &&
             !preferenceActive(TraeRegion.CN, uid, 10_000L + PREFERENCE_MS) &&
             !preferenceActive(TraeRegion.CN, "other-$uid", 11_000L) &&
-            !preferenceActive(TraeRegion.SG, uid, 11_000L)) { "自检失败：1小时优先边界/host+uid隔离" }
+            !preferenceActive(TraeRegion.SG, uid, 11_000L)) { "自检失败：1小时优先边界/host+uid+模型隔离" }
         clearPreference(TraeRegion.CN, uid)
-        check(!preferenceActive(TraeRegion.CN, uid, 11_000L)) { "自检失败：任务失败必须清除优先状态" }
+        clearPreference(TraeRegion.CN, uid, model = "m1")
+        check(!preferenceActive(TraeRegion.CN, uid, 11_000L) &&
+            !preferenceActive(TraeRegion.CN, uid, 11_000L, model = "m1")) { "自检失败：任务失败必须清除优先状态" }
         val payload = Base64.encodeToString(JSONObject().put("data", JSONObject().put("scope", "saas"))
             .toString().toByteArray(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         check(isSaasToken("x.$payload.x") && !eligible(prepared, "x.$payload.x", "u", TraeRegion.CN) &&

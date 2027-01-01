@@ -1966,6 +1966,22 @@ object TraeUpstream {
             }
 
             if (cnPersonal) {
+                val v3Model = prepared.optString("config_name", prepared.optString("model"))
+                val v3Eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
+                var v3Tried = false
+                // 近 1 小时内同一账号×模型 V3 兜底成功过：直接先走 V3，避免每次再撞一遍 V5 的 4011/U002。
+                if (v3Eligible && budget.remaining > 0 &&
+                    TraeAgentV3Upstream.preferenceActive(region, uid, model = v3Model)) {
+                    v3Tried = true
+                    if (!quiet) android.util.Log.w(TAG, "agent-v3 1 小时内已成功过，本请求优先 V3")
+                    val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
+                    if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
+                    if (v3Err == null) { onResult(v3Usage, null); return }
+                    TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
+                    if (finishEmittedFailure(v3Err)) return
+                    // 优先 V3 失败：清除优先状态，继续走一次 V5 主通道（若还有预算）。
+                }
+
                 val (v5Usage, v5Err, _) = runAgentTransport("agent-v5", v5)
                 if (cancel?.isCancelled == true || v5Err == "cancelled") { onResult(null, "cancelled"); return }
                 if (v5Err == null) { onResult(v5Usage, null); return }
@@ -1973,13 +1989,16 @@ object TraeUpstream {
 
                 // V5 预输出失败：只在当前轮无图片（V3 eligible）且错误属于可回退类别时，回退 V3+Helios 一次。
                 // 绝不回退 llm_utils_chat（个人号已实测持续 4011/U002 死亡）。
-                val v3Eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
                 val v5Failure = v5Err ?: budget.lastError ?: "agent:empty"
-                if (v3Eligible && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
+                if (v3Eligible && !v3Tried && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
                     if (!quiet) android.util.Log.w(TAG, "agent-v5 预输出失败 err=$v5Failure，回退 agent-v3(Helios) 一次")
                     val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
                     if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
-                    if (v3Err == null) { onResult(v3Usage, null); return }
+                    if (v3Err == null) {
+                        TraeAgentV3Upstream.markSuccess(region, uid, model = v3Model)
+                        onResult(v3Usage, null); return
+                    }
+                    TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
                     if (finishEmittedFailure(v3Err)) return
                     val finalAgentErr = v3Err ?: v5Failure
                     out(errorFrame(soloErrorMessage(finalAgentErr), soloErrorCode(finalAgentErr)))
@@ -2125,6 +2144,19 @@ object TraeUpstream {
                 r.frames.joinToString("").contains("from-v3") && errCount(r.frames) == 0 && doneCount(r.frames) == 1) {
                 "自检失败：V5 $code 预输出失败应单次回退 V3+Helios 且不回旧直连（v5=$v5C v3=$v3C direct=$dC err=${r.err}）"
             }
+        }
+
+        // 2b. V5 4011_denied 后 V3 成功：同一账号×模型 1 小时内后续请求直接优先 V3，不再先撞一遍 V5
+        run {
+            var v5C = 0; var v3C = 0
+            val first = route("v5-pref", agent = { _, out, cb -> v3C++; v3Ok(out, cb) },
+                v5 = { _, _, cb -> v5C++; cb(null, "agent:4011_denied") })
+            val second = route("v5-pref", agent = { _, out, cb -> v3C++; v3Ok(out, cb) },
+                v5 = { _, out, cb -> v5C++; v5Ok(out, cb) })
+            check(first.err == null && second.err == null && v5C == 1 && v3C == 2) {
+                "自检失败：V3 兜底成功后同账号×模型 1 小时内应优先 V3（v5=$v5C v3=$v3C）"
+            }
+            TraeAgentV3Upstream.clearPreference(TraeRegion.CN, "v5-pref", model = "glm-5")
         }
 
         // 3. 两端都失败：最终错误码与单次错误帧，绝不回旧直连；4011 分类为 FAIL_FAST（不冷却号不换号）

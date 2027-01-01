@@ -3,6 +3,12 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.93] - 2027-01-01
+`versionName` 0.4.92 → **0.4.93**、`versionCode` 96 → **97**。
+
+1. **V3 兜底成功后 1 小时内优先 V3（按账号×模型隔离）**：启用原先只在自检里调用的 `TraeAgentV3Upstream.preferenceActive/markSuccess/clearPreference`，并把优先键从 `host+uid` 扩展为 `host+uid+model`（默认 `model=""` 兼容旧调用）；`TraeUpstream` 的 CN 个人号编排改为：若同一账号×模型在近 1 小时内 V3 兜底成功过，则本请求直接先走 `agent-v3`，成功即返回（不再先撞一遍 V5 的 `4011_denied/U002`）；V3 优先失败则清除优先状态、继续走一次 V5 主通道，且后续不会再重复尝试 V3；V5 失败回退 V3 成功时写入 `markSuccess`，失败时清除。自检补充优先状态过期边界与模型隔离断言，以及真编排“V5 4011_denied → V3 成功 → 第二次请求优先 V3”用例。
+2. **验证与产物**：`build-apk.ps1` 成功；临时探针（仅构建安装验证、代码已还原，源码无 `TEMP-PROBE` 残留）下真号 `deepseek-v4.1-flash-1214` 连续两次请求：第一次日志 `v5 fail err=agent:4011_denied` → `回退 agent-v3(Helios)` → 200；第二次日志 `agent-v3 1 小时内已成功过，本请求优先 V3` → 200（无 V5 失败）。还原探针后正式 0.4.93 安装自检 `TraeUpstream: 上游自检全部通过`、真号流式 200 + `[DONE]`。APK：`out/TraeWork2API-0.4.93-debug.apk`（2649316 字节，SHA-256 `96270E57667C3A5BD99257E57257F800728563FB9D5D539EC3429ABCD5C009D5`）。未推送 GitHub。
+
 ## [0.4.92] - 2027-01-01
 `versionName` 0.4.91 → **0.4.92**、`versionCode` 95 → **96**。
 
