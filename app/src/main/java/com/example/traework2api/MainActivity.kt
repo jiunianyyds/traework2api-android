@@ -254,6 +254,8 @@ class MainActivity : Activity() {
         TraeRegion.selfCheck()
         // 多账号索引自检：uid 是主键，序列化错了会串账号。
         TraeAuthStore.selfCheck()
+        // 备份加密信封自检：往返/错误密码/明文识别，坏了会导出无法恢复的备份。
+        BackupCrypto.selfCheck()
         // 续期判定边界自检：服务现在每个请求都靠它决定要不要续期，判错就是持续 401。
         TraeAuthApi.selfCheck()
         // Token 续期状态机自检：7 天窗口 / 退避 / 死标 / 状态文案，判错会反复轮换 refresh 或误报需重新登录。
@@ -2931,7 +2933,7 @@ class MainActivity : Activity() {
         addView(sectionRow("备份", 0))
         addView(glassCard(topMargin = 0) {
             addView(captionText(
-                "导出内容含明文 access / refresh token，等于账号钥匙 —— 只在本机与自己的设备之间传。" +
+                "导出前会再次确认，可选密码加密（推荐）或明文 JSON —— 备份含账号令牌，等于账号钥匙，只在本机与自己的设备之间传。" +
                     "同一份文件别在多台设备同时用：refresh token 是轮换的，后来的会让先前的失效。"))
             addView(row(top = Tokens.SPACE_3) {
                 addView(ghostBtn("导出为文件", full = true) { promptExportAccounts() },
@@ -3387,7 +3389,7 @@ class MainActivity : Activity() {
     }
 
     private fun regionLabel(region: TraeRegion): String =
-        if (region == TraeRegion.SG) "国际服" else "国服"
+        if (region == TraeRegion.SG) "国际服（已停用）" else "国服"
 
     /** 带「未开发」后缀的区域名（用于详情展示，一眼看出该区域能不能用）。 */
     private fun regionLabelFull(region: TraeRegion): String =
@@ -3729,7 +3731,8 @@ class MainActivity : Activity() {
         promptPickAccounts(
             title = "选择要导出的账号",
             message = "勾选要写进这个文件的账号（共 ${metas.size} 个）。\n" +
-                "文件里是明文 token，等于账号钥匙，别发到公开地方。",
+                "备份含有账号 token，等于账号钥匙，只保存在本机或自己的设备。\n" +
+                "下一步可选择密码加密导出或明文导出。",
             items = metas.map { m ->
                 PickItem(
                     uid = m.uid,
@@ -3738,28 +3741,96 @@ class MainActivity : Activity() {
                     chipText = regionLabel(m.region),
                     chipBg = if (m.region.isSupported) "primary_container" else "warning_container",
                     chipFg = if (m.region.isSupported) "primary" else "warning",
+                    selectable = m.region.isSupported,
+                    checked = m.region.isSupported,
                 )
             },
-            okText = "导出",
-        ) { uids -> exportToFile(uids) }
+            okText = "下一步",
+        ) { uids -> promptExportSecurity(uids) }
+    }
+
+    /** 导出前确认：明确告知含账号 token，并要求选择加密还是明文。 */
+    private fun promptExportSecurity(uids: Set<String>) {
+        showItemMenu(
+            "导出前确认",
+            listOf(
+                "密码加密导出（推荐）" to { promptExportPassword(uids) },
+                "明文 JSON 导出" to { confirmPlaintextExport(uids) },
+            ),
+            hint = "备份文件包含账号 access / refresh token，等于账号钥匙。\n" +
+                "只保存在本机或自己的设备，不要发到聊天/群聊/网盘等公开或共享位置。\n" +
+                "推荐设置密码加密；密码忘记后备份无法恢复。",
+        )
+    }
+
+    /** 加密导出：输入两次密码，至少 6 位。 */
+    private fun promptExportPassword(uids: Set<String>) {
+        fun pwdInput(hintText: String) = EditText(this).apply {
+            hint = hintText
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        val p1 = pwdInput("设置密码（至少 ${BackupCrypto.MIN_PASSWORD_CHARS} 位）")
+        val p2 = pwdInput("再次输入密码")
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(p1)
+            addView(p2, top(8))
+        }
+        confirmDialog(
+            title = "设置备份密码",
+            message = "密码至少 ${BackupCrypto.MIN_PASSWORD_CHARS} 位。请自行牢记：忘记密码后备份无法恢复。",
+            okText = "加密导出",
+            content = panel,
+            okGuard = {
+                val a = p1.text.toString()
+                val b = p2.text.toString()
+                when {
+                    a.length < BackupCrypto.MIN_PASSWORD_CHARS -> { toast("密码至少 ${BackupCrypto.MIN_PASSWORD_CHARS} 位"); false }
+                    a != b -> { toast("两次输入的密码不一致"); false }
+                    else -> true
+                }
+            },
+        ) { exportToFile(uids, p1.text.toString()) }
+    }
+
+    /** 明文导出二次确认。 */
+    private fun confirmPlaintextExport(uids: Set<String>) {
+        confirmDialog(
+            title = "确认导出明文备份",
+            message = "将导出明文 access / refresh token，任何拿到文件的人都能直接登录这些账号。\n" +
+                "只在本机或自己的设备保存，别发到聊天、群组或网盘。\n\n确认仍要明文导出？",
+            okText = "仍要明文导出",
+            cancelText = "取消",
+            danger = true,
+        ) { exportToFile(uids, null) }
     }
 
     /** 导出到文件。SAF 不需要任何存储权限，也不需要 FileProvider（全程 content:// 单次授权）。 */
-    private fun exportToFile(uids: Set<String>) {
-        val json = runCatching { TraeAuthStore.exportJson(this, uids) }.getOrElse {
+    private fun exportToFile(uids: Set<String>, password: String?) {
+        val plain = runCatching { TraeAuthStore.exportJson(this, uids) }.getOrElse {
             toast("导出失败：${it.message}")
             return
         }
         // 解不开 token 的账号已被 exportJson 跳过 —— 文件名必须写**真实**条数，
         // 否则"勾 3 个、文件名写 3、文件里只有 2 条"，导入端汇总数对不上，用户会以为文件坏了。
-        val n = TraeAuthStore.countAccounts(json)
+        val n = TraeAuthStore.countAccounts(plain)
         if (n == 0) {
-            toast("选中的账号都读不出 token，未导出")
+            toast("选中的账号都不可导出（历史不支持账号或读不出 token）")
             return
         }
+        val encrypted = !password.isNullOrEmpty()
+        val json = if (encrypted) {
+            runCatching { BackupCrypto.encrypt(plain, password!!) }.getOrElse {
+                toast("加密失败：${it.message}")
+                return
+            }
+        } else plain
         pendingExportJson = json
-        pendingExportNote = if (n < uids.size) "（${uids.size - n} 个账号读不出 token，已跳过）" else ""
-        val name = "traework2api-${n}accounts-" +
+        pendingExportNote = (if (encrypted) "（已加密）" else "（明文）") +
+            if (n < uids.size) "（${uids.size - n} 个账号不可导出或读不出 token，已跳过）" else ""
+        val name = "traework2api-${n}accounts-" + (if (encrypted) "encrypted-" else "") +
             SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date()) + ".json"
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -3795,6 +3866,32 @@ class MainActivity : Activity() {
      * 为什么不选完文件直接导：用户从旧备份恢复时，最想知道的是"导进来会不会把现在能用的号弄坏"。
      * 预览把这件事摊开，而不是导完再告诉他"跳过 3 个"。
      */
+    /** 导入加密备份：输入密码 → 解密 → 走原有预览/勾选/导入流程。 */
+    private fun promptImportPassword(envelopeText: String) {
+        val edit = EditText(this).apply {
+            hint = "输入备份密码"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        confirmDialog(
+            title = "输入备份密码",
+            message = "这是加密的账号备份，请输入导出时设置的密码。密码错误或文件损坏将无法导入。",
+            okText = "解密",
+            content = edit,
+            okGuard = {
+                if (edit.text.isNullOrEmpty()) { toast("请输入密码"); false } else true
+            },
+        ) {
+            val pwd = edit.text.toString()
+            val plain = runCatching { BackupCrypto.decrypt(envelopeText, pwd) }.getOrElse {
+                toast("解密失败：${it.message}")
+                return@confirmDialog
+            }
+            promptImportPreview(plain)
+        }
+    }
+
     private fun promptImportPreview(text: String) {
         val previews = runCatching { TraeAuthStore.previewImport(this, text) }.getOrElse {
             toast("导入失败：${it.message}")
@@ -3803,13 +3900,19 @@ class MainActivity : Activity() {
         val added = previews.count { it.status == TraeAuthStore.ImportStatus.ADD }
         val updated = previews.count { it.status == TraeAuthStore.ImportStatus.UPDATE }
         val skipped = previews.count { it.status == TraeAuthStore.ImportStatus.SKIP }
+        val unsupported = previews.count { it.status == TraeAuthStore.ImportStatus.UNSUPPORTED }
 
         if (added + updated == 0) {
             // 全是"跳过"：仍然给出理由，别让用户以为导入失败
+            val detail = if (unsupported > 0 && skipped == 0) {
+                "文件里 ${previews.size} 个账号全部是已停止支持的国际服（SG）账号，不会导入；当前仅支持国服个人账号。"
+            } else {
+                "文件里 ${previews.size} 个账号，本地凭据都比它新且没过期，导进来也会被跳过。\n" +
+                    "想强制用文件里这份：先在账号页删掉那个号，再导入。"
+            }
             confirmDialog(
                 title = "没有需要导入的账号",
-                message = "文件里 ${previews.size} 个账号，本地凭据都比它新且没过期，导进来也会被跳过。\n" +
-                    "想强制用文件里这份：先在账号页删掉那个号，再导入。",
+                message = detail,
                 okText = "知道了",
                 cancelText = null,
             ) {}
@@ -3818,8 +3921,10 @@ class MainActivity : Activity() {
 
         promptPickAccounts(
             title = "确认要导入的账号",
-            message = "文件里 ${previews.size} 个：新增 $added，更新 $updated，跳过 $skipped。\n" +
-                "「跳过」= 本地这条凭据更新且还没过期 —— 覆盖会把能用的 refresh token 换成旧的。",
+            message = "文件里 ${previews.size} 个：新增 $added，更新 $updated，跳过 $skipped" +
+                (if (unsupported > 0) "，不支持 $unsupported" else "") + "。\n" +
+                "「跳过」= 本地这条凭据更新且还没过期 —— 覆盖会把能用的 refresh token 换成旧的。\n" +
+                "「不支持」= 国际服（SG）等历史账号，已停止支持，不会导入。",
             items = previews.map { p ->
                 PickItem(
                     uid = p.uid,
@@ -3829,21 +3934,23 @@ class MainActivity : Activity() {
                         TraeAuthStore.ImportStatus.ADD -> "新增"
                         TraeAuthStore.ImportStatus.UPDATE -> "更新"
                         TraeAuthStore.ImportStatus.SKIP -> "跳过"
+                        TraeAuthStore.ImportStatus.UNSUPPORTED -> "不支持"
                     },
                     chipBg = when (p.status) {
                         TraeAuthStore.ImportStatus.ADD -> "success_container"
                         TraeAuthStore.ImportStatus.UPDATE -> "primary_container"
                         TraeAuthStore.ImportStatus.SKIP -> "surface_variant"
+                        TraeAuthStore.ImportStatus.UNSUPPORTED -> "warning_container"
                     },
                     chipFg = when (p.status) {
                         TraeAuthStore.ImportStatus.ADD -> "success"
                         TraeAuthStore.ImportStatus.UPDATE -> "primary"
                         TraeAuthStore.ImportStatus.SKIP -> "on_surface_variant"
+                        TraeAuthStore.ImportStatus.UNSUPPORTED -> "warning"
                     },
-                    // 跳过项不给勾：勾了也会被合并规则再判一次跳过，
-                    // "明确要求导入却什么都没发生"是最糟的体验。
-                    selectable = p.status != TraeAuthStore.ImportStatus.SKIP,
-                    checked = p.status != TraeAuthStore.ImportStatus.SKIP,
+                    // 跳过/不支持项不给勾：勾了也不会被导入
+                    selectable = p.status == TraeAuthStore.ImportStatus.ADD || p.status == TraeAuthStore.ImportStatus.UPDATE,
+                    checked = p.status == TraeAuthStore.ImportStatus.ADD || p.status == TraeAuthStore.ImportStatus.UPDATE,
                 )
             },
             okText = "导入",
@@ -3857,6 +3964,8 @@ class MainActivity : Activity() {
             "覆盖本地 · ${expShort(p.localExpiresAt)} → ${expShort(p.fileExpiresAt)}"
         TraeAuthStore.ImportStatus.SKIP ->
             "本地凭据更新（${expShort(p.localExpiresAt)}），已跳过"
+        TraeAuthStore.ImportStatus.UNSUPPORTED ->
+            "国际服（SG）等历史账号已停止支持，仅支持国服个人账号"
     }
 
     /** 紧凑到期时间：`formatExp` 会写"剩 x 天"，在列表一行里放不下。 */
@@ -3876,7 +3985,7 @@ class MainActivity : Activity() {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 result.onSuccess { report ->
                     // 跳过要解释清楚：用户把旧备份导回同一台机器时全被跳过，不说明会以为失败
-                    val note = if (report.skipped > 0) "，跳过 ${report.skipped}（本地凭据更新）" else ""
+                    val note = if (report.skipped > 0) "，跳过 ${report.skipped}（本地凭据更新或历史不支持账号）" else ""
                     toast("导入完成：新增 ${report.added}，更新 ${report.updated}$note")
                     invalidateAccountQuota()
                     redraw()
@@ -3949,8 +4058,11 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     result.onSuccess { text ->
                         // statSize 在部分 provider 上返回 -1（大小未知），这里再兜一次
-                        if (text.length > MAX_IMPORT_BYTES) toast("文件太大，不像是账号备份")
-                        else promptImportPreview(text)   // 先给预览，勾完才真正写盘
+                        when {
+                            text.length > MAX_IMPORT_BYTES -> toast("文件太大，不像是账号备份")
+                            BackupCrypto.isEncrypted(text) -> promptImportPassword(text) // 加密备份先输密码
+                            else -> promptImportPreview(text)   // 先给预览，勾完才真正写盘
+                        }
                     }.onFailure { toast("读取失败：${it.message}") }
                 }
             }

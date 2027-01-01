@@ -307,7 +307,8 @@ object TraeAuthStore {
      */
     internal fun pickFailoverCandidate(metas: List<AccountMeta>, failedUid: String): AccountMeta? {
         val others = metas.filter { it.uid != failedUid }
-        return others.firstOrNull { TraeRegion.fromId(it.regionId).isSupported } ?: others.firstOrNull()
+        // 只从受支持区域（CN）里选；SG 只是历史遗留占位，不再参与换号。
+        return others.firstOrNull { TraeRegion.fromId(it.regionId).isSupported }
     }
 
     /** 读取**当前账号**的凭证；无账号或解密失败返回 null。 */
@@ -591,7 +592,7 @@ object TraeAuthStore {
         val arr = JSONArray()
         // 用 list() 的**原始数组顺序**导出（不排序）：自定义顺序就是数组顺序，
         // 排序后再导出会让"导出 → 导入"的顺序和用户看到的顺序不一致。
-        for (m in list(context).filter { uids == null || it.uid in uids }) {
+        for (m in list(context).filter { (uids == null || it.uid in uids) && it.region.isSupported }) {
             // 解不开的账号跳过，不导出半个条目（否则导入端只会得到一个空 token 的废号）
             val cred = loadByUid(context, m.uid) ?: continue
             arr.put(JSONObject()
@@ -631,8 +632,8 @@ object TraeAuthStore {
         val total: Int get() = added + updated
     }
 
-    /** 导入时单个账号会走哪条路。 */
-    enum class ImportStatus { ADD, UPDATE, SKIP }
+    /** 导入时单个账号会走哪条路。UNSUPPORTED = 历史 SG/非国服账号，仅提示、不导入。 */
+    enum class ImportStatus { ADD, UPDATE, SKIP, UNSUPPORTED }
 
     /**
      * 导入预览的一行。UI 只读它，**不自己重算合并规则**（规则在 [decideImportStatus]）。
@@ -655,8 +656,11 @@ object TraeAuthStore {
      * 因为用旧备份覆盖等于把一个还能用的凭据换成死值（这个方向错一次就得重新扫码登录）。
      * 反过来本地那条已过期/未知（`expiresAt=0`）时照常覆盖 —— 它反正也用不了了。
      */
-    internal fun decideImportStatus(old: AccountMeta?, fileExpiresAt: Long, nowSec: Long): ImportStatus =
+    internal fun decideImportStatus(
+        old: AccountMeta?, fileExpiresAt: Long, nowSec: Long, regionId: String = TraeRegion.CN.id,
+    ): ImportStatus =
         when {
+            !TraeRegion.fromId(regionId).isSupported -> ImportStatus.UNSUPPORTED
             old != null && old.expiresAt > nowSec && old.expiresAt >= fileExpiresAt -> ImportStatus.SKIP
             old != null -> ImportStatus.UPDATE
             else -> ImportStatus.ADD
@@ -741,7 +745,7 @@ object TraeAuthStore {
                 uid = cred.uid,
                 nickname = cred.nickname,
                 regionId = cred.regionId,
-                status = decideImportStatus(old, cred.expiresAt, nowSec),
+                status = decideImportStatus(old, cred.expiresAt, nowSec, cred.regionId),
                 fileExpiresAt = cred.expiresAt,
                 localExpiresAt = old?.expiresAt ?: 0L,
             )
@@ -785,7 +789,7 @@ object TraeAuthStore {
         val toWrite = mutableListOf<Triple<ImportEntry, String, String>>()
         for (p in classify(context, parsed)) {
             when (p.status) {
-                ImportStatus.SKIP -> { skipped++; continue }
+                ImportStatus.SKIP, ImportStatus.UNSUPPORTED -> { skipped++; continue }
                 ImportStatus.ADD -> added++
                 ImportStatus.UPDATE -> updated++
             }
@@ -1193,8 +1197,8 @@ object TraeAuthStore {
         check(pickFailoverCandidate(listOf(sg, cn), sg.uid) == cn) {
             "自检失败：国际服挂掉时应换到国服账号"
         }
-        check(pickFailoverCandidate(listOf(cn, sg), cn.uid) == sg) {
-            "自检失败：只剩国际服可换时仍应给出它（聊胜于无）"
+        check(pickFailoverCandidate(listOf(cn, sg), cn.uid) == null) {
+            "自检失败：只剩国际服占位时不应把它当换号候选"
         }
         check(pickFailoverCandidate(listOf(cn), cn.uid) == null) {
             "自检失败：只有一个账号时不应换号"
@@ -1225,6 +1229,9 @@ object TraeAuthStore {
         }
         check(decideImportStatus(stale, 0L, nowSec) == ImportStatus.UPDATE) {
             "自检失败：本地已过期时，文件里到期未知也应覆盖"
+        }
+        check(decideImportStatus(null, nowSec + 50, nowSec, TraeRegion.SG.id) == ImportStatus.UNSUPPORTED) {
+            "自检失败：历史 SG 备份应标为不支持、不导入"
         }
 
         // —— 新增字段（排序/置顶）必须能被 copy 保留 ——

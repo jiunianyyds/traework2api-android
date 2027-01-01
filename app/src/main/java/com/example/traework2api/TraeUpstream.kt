@@ -383,8 +383,6 @@ object TraeUpstream {
      * 详细表只用来补倍率/会员/促销标签（见 [fetchModels]）。
      */
     const val EP_CATALOG = "/api/remote/v1/models"
-    /** 直连聊天端点（CN/SG 单 POST）。必须带保守形状的 `X-Device-Id`（见 [solo]）。 */
-    const val EP_CHAT = "/api/agent/v3/llm_utils_chat"
     const val EP_CHECKIN_STATUS = "/trae/api/v2/ug/checkin_credits/status"
     const val EP_CLAIM = "/trae/api/v2/ug/checkin_credits/claim"
     const val EP_ENT_USAGE = "/trae/api/v2/pay/ide_user_ent_usage"
@@ -918,18 +916,14 @@ object TraeUpstream {
      * token 只进内存与请求头，绝不落日志。
      */
     fun fetchModels(tok: String, uid: String = "", region: TraeRegion = TraeRegion.current): JSONArray? {
-        // 区域由调用方显式传（UI 传当前账号的 cred.region）；缺省沿用全局只为兼容旧调用。
-        // 表也走同一个 SOLO 端点，只有 CN 实测过。
+        // 区域由调用方显式传（UI 传当前账号的 cred.region）；仅 CN 受支持。
         val reg = region
-        if (!reg.canQueryQuota) return null
-        val mainFn = if (reg == TraeRegion.SG) reg.chatFunction else FUNCTION
-        val main = fetchDetail(tok, uid, reg, mainFn)
+        if (reg != TraeRegion.CN) return null
+        val main = fetchDetail(tok, uid, reg, FUNCTION)
         val agent = fetchDetail(tok, uid, reg, AGENT_FUNCTION)
         val catalog = fetchCatalog(tok, uid, reg)
         return if (catalog != null) {
-            mergeCatalog(catalog, agent, main, mainFn, if (reg == TraeRegion.SG) reg.chatFunction else AGENT_FUNCTION)
-        } else if (reg == TraeRegion.SG) {
-            main ?: agent
+            mergeCatalog(catalog, agent, main, FUNCTION, AGENT_FUNCTION)
         } else {
             main
         }
@@ -969,17 +963,15 @@ object TraeUpstream {
      * 窗口取 `context_window_tokens.max`（上游给 `{dev, max}` 两档，dev 是客户端默认用的较低档）。
      * `functions` 必须显式带上 —— 不带只回 `solo_coder` 一组。失败/缺组返回 null。
      */
-    /** 名录查询的 functions 参数：CN 保持已实测的两组；SG 按参考项目实测用 solo_agent_remote。 */
-    internal fun catalogQueryFunctions(region: TraeRegion): String =
-        if (region == TraeRegion.SG) "solo_agent_remote,solo_work_remote" else "$AGENT_FUNCTION,$FUNCTION"
+    /** 名录查询的 functions 参数（仅 CN）。 */
+    internal fun catalogQueryFunctions(): String = "$AGENT_FUNCTION,$FUNCTION"
 
-    /** 名录里取哪一组做官方骨架：CN = solo_agent；SG = solo_agent_remote（2026-09-15 实测 7 个）。 */
-    internal fun catalogGroupFunction(region: TraeRegion): String =
-        if (region == TraeRegion.SG) "solo_agent_remote" else AGENT_FUNCTION
+    /** 名录里取哪一组做官方骨架（仅 CN）。 */
+    internal fun catalogGroupFunction(): String = AGENT_FUNCTION
 
     private fun fetchCatalog(tok: String, uid: String, reg: TraeRegion): List<Triple<String, String, Long>>? {
         val req = Request.Builder()
-            .url(reg.agentHost + EP_CATALOG + "?functions=" + catalogQueryFunctions(reg))
+            .url(reg.agentHost + EP_CATALOG + "?functions=" + catalogQueryFunctions())
             .get()
             .solo(tok, stream = false, uid = uid, region = reg)
             .build()
@@ -992,7 +984,7 @@ object TraeUpstream {
                 }
                 val groups = JSONObject(text).optJSONObject("data")?.optJSONArray("list") ?: return null
                 val out = ArrayList<Triple<String, String, Long>>()
-                val wantGroup = catalogGroupFunction(reg)
+                val wantGroup = catalogGroupFunction()
                 for (g in 0 until groups.length()) {
                     val group = groups.optJSONObject(g) ?: continue
                     if (group.optString("function") != wantGroup) continue
@@ -1243,37 +1235,7 @@ object TraeUpstream {
             check(!f.contains("event:")) { "自检失败：错误帧不该带 event: 前缀（客户端不认）" }
         }
 
-        // 排队提示（2026-12-16 实测 Kuka-T 的原始流）：queue_begin → 带 position 的
-        // request_wait_in_queue 每 3 秒重发一次（名次会变）→ 只有 progress_notice 心跳 → 正文一个字节都不发。
-        // 每次名次变化都走 [onQueue] 回调（App 侧负责 20 秒节拍、多请求合并和屏幕底部弹窗）；
-        // 回复正文保持干净，不写任何排队文字。
-        run {
-            val posEvents = (0..6).joinToString("") { i ->
-                "event:request_wait_in_queue\ndata:{\"position\":${1974 - i},\"message\":\"Too many current requests.\"}\n\n"
-            }
-            val raw = "event:queue_begin\ndata:{\"queue_id\":\"q\"}\n\n" + posEvents +
-                "event:progress_notice\ndata:\";Processing\"\n\n" +
-                "event:output\ndata:{\"response\":\"好\"}\n\n" +
-                "event:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
-            val chunks = ArrayList<String>()
-            val notices = ArrayList<Int>()
-            var err: String? = "未收尾"
-            streamSse(raw.reader().buffered(), { chunks.add(it) }, { _, e -> err = e }, { notices.add(it) })
-            check(notices == (1973 downTo 1967).toList()) {
-                "自检失败：每个排队事件都应以最新名次（position-1）回调 onQueue，得到 $notices"
-            }
-            check(chunks.none { it.contains("上游排队中") }) {
-                "自检失败：排队提示不该写进回复正文，得到 $chunks"
-            }
-            check(err == null && chunks.last() == "data: [DONE]\n\n") { "自检失败：排队提示不该影响正常收尾" }
-            // 没有排队事件的普通流一条提示都不该有
-            val plain = ArrayList<String>()
-            val plainNotices = ArrayList<Int>()
-            streamSse("event:output\ndata:{\"response\":\"好\"}\n\nevent:done\ndata:{\"finish_reason\":\"stop\"}\n\n"
-                .reader().buffered(), { plain.add(it) }, { _, _ -> }, { plainNotices.add(it) })
-            check(plainNotices.isEmpty()) { "自检失败：普通流不该出现排队提示，得到 $plainNotices" }
-        }
-
+        // 旧直连的排队/SSE 转换已随直连一起移除；V5/V3 各自负责自己的事件解析与排队回调。
         // 缓存字段归一：上游用 cache_read_input_tokens，客户端读 prompt_tokens_details.cached_tokens。
         // 漏了这一步，客户端「缓存命中」恒为 0%。
         run {
@@ -1480,44 +1442,30 @@ object TraeUpstream {
 
         // 远端名录合并：顺序/展示名跟名录、标签跟详细表、归属 function 跟着走
         run {
-            check(catalogQueryFunctions(TraeRegion.CN) == "$AGENT_FUNCTION,$FUNCTION") {
-                "自检失败：CN 名录查询 function 不应变化"
-            }
-            check(catalogGroupFunction(TraeRegion.SG) == "solo_agent_remote") {
-                "自检失败：SG 名录应取 solo_agent_remote 组"
-            }
-            check(soloFunctionCandidates(TraeRegion.SG, "solo_agent") == listOf("solo_work_lite", FUNCTION)) {
-                "自检失败：SG 候选 function 应跳过不可聊天的 solo_agent，默认 solo_work_lite"
-            }
-            check(soloFunctionCandidates(TraeRegion.CN, "solo_agent") == listOf("solo_agent", FUNCTION)) {
-                "自检失败：CN 候选 function 应优先回放模型表归属，其次回落主 function"
-            }
-            check(soloErrorMessage("solo:1005").contains("套餐") && soloErrorCode("solo:1005") == "model_plan_required") {
-                "自检失败：1005 应映射成套餐不支持提示"
-            }
-            check(soloErrorCode("solo:4011") == "rate_limit" && !isWrongFunctionError("solo:1005")) {
-                "自检失败：4011 应映射限流，1005 不应触发 function 重试"
+            check(catalogQueryFunctions() == "$AGENT_FUNCTION,$FUNCTION" &&
+                catalogGroupFunction() == AGENT_FUNCTION) {
+                "自检失败：名录查询 function 应为 CN 的已实测两组"
             }
             val http4011 = failureLogFields(
-                TraeRegion.CN, "u1", "m1", 1, "solo:http:4011", false, null, 25,
+                TraeRegion.CN, "u1", "m1", 1, "agent:http:429", false, null, 25,
             )
-            val sse4011 = failureLogFields(
-                TraeRegion.SG, "u2", "m2", 2, "solo:4011", true, 18, 30,
+            val agent4011 = failureLogFields(
+                TraeRegion.CN, "u2", "m2", 2, "agent:4011", true, 18, 30,
             )
             check(http4011.contains("region=CN") && http4011.contains("uid=u1") &&
                 http4011.contains("model=m1") && http4011.contains("attempt=1") &&
-                http4011.contains("channel=HTTP") && http4011.contains("code=4011") &&
+                http4011.contains("channel=AGENT_HTTP") && http4011.contains("code=429") &&
                 http4011.contains("choices=false") && http4011.contains("cooldownDecision=COOLDOWN") &&
                 http4011.contains("firstByteMs=-1") && http4011.contains("totalMs=25")) {
-                "自检失败：HTTP 4011 日志缺少判因字段：$http4011"
+                "自检失败：Agent HTTP 429 日志缺少判因字段：$http4011"
             }
-            check(sse4011.contains("region=SG") && sse4011.contains("channel=SSE") &&
-                sse4011.contains("code=4011") && sse4011.contains("choices=true") &&
-                sse4011.contains("firstByteMs=18")) {
-                "自检失败：SSE 4011 日志没有与 HTTP 4011 区分：$sse4011"
+            check(agent4011.contains("region=CN") && agent4011.contains("channel=AGENT") &&
+                agent4011.contains("code=4011") && agent4011.contains("choices=true") &&
+                agent4011.contains("firstByteMs=18")) {
+                "自检失败：Agent 4011 日志字段不对：$agent4011"
             }
             check(listOf("token=", "refreshToken", "prompt=", "DeviceProof", "deviceId=")
-                .none { it in http4011 || it in sse4011 }) {
+                .none { it in http4011 || it in agent4011 }) {
                 "自检失败：4011 日志白名单不应包含凭证、prompt 或设备私密材料"
             }
             val diagHeadersObj = Headers.headersOf(
@@ -1545,9 +1493,6 @@ object TraeUpstream {
                 soloErrorMessage("agent:context_too_long").contains("对话过长") &&
                 soloErrorMessage("agent:4026").contains("对话过长")) {
                 "自检失败：4011 拒绝与长上下文错误映射不符"
-            }
-            check(isWrongFunctionError("solo:4001") && isWrongFunctionError("solo:4023")) {
-                "自检失败：4001/4023 应视为 function 不匹配"
             }
             val agent = JSONArray()
                 .put(JSONObject().put("id", "new").put("name", "新模型").put("member_only", true))
@@ -1680,30 +1625,7 @@ object TraeUpstream {
             }.isFailure) { "自检失败：prepareBody 必须拒绝非法 model，不得回落默认" }
         }
 
-        // 排队提示的生命周期：入队回调一次，开始出正文（离开队列）就应回调 onQueueEnd，
-        // 且整条流里只回调一次 —— 否则排队弹窗会在正文输出期间每 20 秒继续误弹。
-        val sse = "event: request_wait_in_queue\ndata: {\"position\":3}\n\n" +
-            "event: output\ndata: {\"response\":\"hi\"}\n\n" +
-            "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n"
-        val queueAhead = ArrayList<Int>()
-        var queueEnds = 0
-        var chunksBeforeQueueEnd = -1
-        val chunks = ArrayList<String>()
-        streamSse(
-            java.io.BufferedReader(java.io.StringReader(sse)),
-            { chunks.add(it) },
-            { _, _ -> },
-            { a -> queueAhead.add(a) },
-            {
-                queueEnds++
-                if (chunksBeforeQueueEnd < 0) chunksBeforeQueueEnd = chunks.size
-            },
-        )
-        check(queueAhead == listOf(2)) { "自检失败：排队名次应按 position-1 回调" }
-        check(queueEnds == 1) { "自检失败：离开队列后 onQueueEnd 应且只应回调一次" }
-        check(chunksBeforeQueueEnd == 0) { "自检失败：出正文前就应结束排队态" }
-        check(chunks.any { it.contains("\"choices\"") }) { "自检失败：排队后的 output 应正常产出正文块" }
-
+        // 旧直连的排队生命周期/SSE 转换已随直连一起移除；V5/V3 各自负责排队回调。
         // ---- 本地按账号排队：动态上限 / 取消 / 超时 / FIFO ----
         run {
             check(effectiveConcurrencyLimit(0) == 1 && effectiveConcurrencyLimit(1) == 1) {
@@ -1807,11 +1729,14 @@ object TraeUpstream {
         concurrencyLimit: Int = 1,
         onResult: (JSONObject?, String?) -> Unit,
     ) {
+        // 只支持国服个人账号；SG / SaaS token 已不再支持，直接本地报错，不出站。
+        if (region != TraeRegion.CN || uid.isBlank() || TraeAgentV3Upstream.isSaasToken(traeToken)) {
+            out(errorFrame(soloErrorMessage("unsupported_account"), soloErrorCode("unsupported_account")))
+            onResult(null, "unsupported_account")
+            return
+        }
         chatStreamWithTransports(
             prepared, traeToken, uid, region, out, cancel, onQueue, onQueueEnd, concurrencyLimit,
-            direct = { fn, attempt, directOut, endQueue, result ->
-                soloChat(prepared, traeToken, uid, region, fn, directOut, onQueue, endQueue, cancel, attempt, result)
-            },
             agent = { attempt, agentOut, result ->
                 TraeAgentV3Upstream.chat(
                     prepared, traeToken, uid, client, agentOut, cancel, result, attempt,
@@ -1839,7 +1764,6 @@ object TraeUpstream {
         onQueue: (Int) -> Unit,
         onQueueEnd: () -> Unit,
         concurrencyLimit: Int,
-        direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
         agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
         v5: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit = { _, _, result -> result(null, "agent:ineligible") },
         quiet: Boolean = false,
@@ -1864,6 +1788,11 @@ object TraeUpstream {
         }
         val budget = cancel?.requestBudget ?: RequestBudget()
         if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
+        if (region != TraeRegion.CN || uid.isBlank() || TraeAgentV3Upstream.isSaasToken(traeToken)) {
+            out(errorFrame(soloErrorMessage("unsupported_account"), soloErrorCode("unsupported_account")))
+            onResult(null, "unsupported_account")
+            return
+        }
         if (budget.remaining <= 0) {
             // 预算已用尽（典型：LocalFakeServer 换号入口）：0 上游调用，直接补最后一次错误的终态帧。
             val last = budget.lastError ?: "interrupted"
@@ -1894,10 +1823,8 @@ object TraeUpstream {
         }
         val execStartWallMs = System.currentTimeMillis()
         var emitted = false
-        var err: String? = null
         try {
             var usage: JSONObject? = null
-            val cnPersonal = region == TraeRegion.CN && uid.isNotBlank() && !TraeAgentV3Upstream.isSaasToken(traeToken)
             val waitCancellable: (Long) -> Boolean = wait ?: { ms ->
                 cancel?.awaitCancelled(ms) ?: try {
                     Thread.sleep(ms); false
@@ -1978,109 +1905,48 @@ object TraeUpstream {
                 return true
             }
 
-            if (cnPersonal) {
-                val v3Model = prepared.optString("config_name", prepared.optString("model"))
-                val v3Eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
-                var v3Tried = false
-                // 近 1 小时内同一账号×模型 V3 兜底成功过：直接先走 V3，避免每次再撞一遍 V5 的 4011/U002。
-                if (v3Eligible && budget.remaining > 0 &&
-                    TraeAgentV3Upstream.preferenceActive(region, uid, model = v3Model)) {
-                    v3Tried = true
-                    if (!quiet) android.util.Log.w(TAG, "agent-v3 1 小时内已成功过，本请求优先 V3")
-                    val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
-                    if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
-                    if (v3Err == null) { onResult(v3Usage, null); return }
-                    TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
-                    if (finishEmittedFailure(v3Err)) return
-                    // 优先 V3 失败：清除优先状态，继续走一次 V5 主通道（若还有预算）。
-                }
+            // 国服个人账号：V5 主通道，预输出失败按条件回退 V3+Helios 一次；旧直连已删除。
+            val v3Model = prepared.optString("config_name", prepared.optString("model"))
+            val v3Eligible = TraeAgentV3Upstream.eligible(prepared, traeToken, uid, region)
+            var v3Tried = false
+            // 近 1 小时内同一账号×模型 V3 兜底成功过：直接先走 V3，避免每次再撞一遍 V5 的 4011/U002。
+            if (v3Eligible && budget.remaining > 0 &&
+                TraeAgentV3Upstream.preferenceActive(region, uid, model = v3Model)) {
+                v3Tried = true
+                if (!quiet) android.util.Log.w(TAG, "agent-v3 1 小时内已成功过，本请求优先 V3")
+                val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
+                if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
+                if (v3Err == null) { onResult(v3Usage, null); return }
+                TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
+                if (finishEmittedFailure(v3Err)) return
+                // 优先 V3 失败：清除优先状态，继续走一次 V5 主通道（若还有预算）。
+            }
 
-                val (v5Usage, v5Err, _) = runAgentTransport("agent-v5", v5)
-                if (cancel?.isCancelled == true || v5Err == "cancelled") { onResult(null, "cancelled"); return }
-                if (v5Err == null) { onResult(v5Usage, null); return }
-                if (finishEmittedFailure(v5Err)) return
+            val (v5Usage, v5Err, _) = runAgentTransport("agent-v5", v5)
+            if (cancel?.isCancelled == true || v5Err == "cancelled") { onResult(null, "cancelled"); return }
+            if (v5Err == null) { onResult(v5Usage, null); return }
+            if (finishEmittedFailure(v5Err)) return
 
-                // V5 预输出失败：只在当前轮无图片（V3 eligible）且错误属于可回退类别时，回退 V3+Helios 一次。
-                // 绝不回退 llm_utils_chat（个人号已实测持续 4011/U002 死亡）。
-                val v5Failure = v5Err ?: budget.lastError ?: "agent:empty"
-                if (v3Eligible && !v3Tried && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
-                    if (!quiet) android.util.Log.w(TAG, "agent-v5 预输出失败 err=$v5Failure，回退 agent-v3(Helios) 一次")
-                    val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
-                    if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
-                    if (v3Err == null) {
-                        TraeAgentV3Upstream.markSuccess(region, uid, model = v3Model)
-                        onResult(v3Usage, null); return
-                    }
-                    TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
-                    if (finishEmittedFailure(v3Err)) return
-                    val finalAgentErr = v3Err ?: v5Failure
-                    out(errorFrame(soloErrorMessage(finalAgentErr), soloErrorCode(finalAgentErr)))
-                    onResult(v3Usage ?: v5Usage, finalAgentErr)
-                    return
+            // V5 预输出失败：只在当前轮无图片（V3 eligible）且错误属于可回退类别时，回退 V3+Helios 一次。
+            val v5Failure = v5Err ?: budget.lastError ?: "agent:empty"
+            if (v3Eligible && !v3Tried && budget.remaining > 0 && TraeAgentV5Upstream.shouldFallbackV5ToV3(v5Failure)) {
+                if (!quiet) android.util.Log.w(TAG, "agent-v5 预输出失败 err=$v5Failure，回退 agent-v3(Helios) 一次")
+                val (v3Usage, v3Err, _) = runAgentTransport("agent-v3", agent)
+                if (cancel?.isCancelled == true || v3Err == "cancelled") { onResult(null, "cancelled"); return }
+                if (v3Err == null) {
+                    TraeAgentV3Upstream.markSuccess(region, uid, model = v3Model)
+                    onResult(v3Usage, null); return
                 }
-                out(errorFrame(soloErrorMessage(v5Failure), soloErrorCode(v5Failure)))
-                onResult(v5Usage, v5Failure)
+                TraeAgentV3Upstream.clearPreference(region, uid, model = v3Model)
+                if (finishEmittedFailure(v3Err)) return
+                val finalAgentErr = v3Err ?: v5Failure
+                out(errorFrame(soloErrorMessage(finalAgentErr), soloErrorCode(finalAgentErr)))
+                onResult(v3Usage ?: v5Usage, finalAgentErr)
                 return
             }
-
-            // 非 CN 个人号（SG / SaaS token）：保留原 llm_utils_chat 直连候选路径，行为不变。
-            val model = prepared.optString("config_name")
-            val modelFn = functionOf(ModelsRepo.current(), model)
-            val candidates = soloFunctionCandidates(region, modelFn)
-            if (budget.remaining > 0) {
-                for ((idx, fn) in candidates.withIndex()) {
-                    val attemptStart = System.nanoTime()
-                    var firstByteMs: Long? = null
-                    var queueEnded = false
-                    val endAttemptQueue = {
-                        if (!queueEnded) { queueEnded = true; onQueueEnd() }
-                    }
-                    val guarded: (String) -> Unit = guarded@{ s ->
-                        if (cancel?.isCancelled == true) return@guarded
-                        if (firstByteMs == null) {
-                            firstByteMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStart)
-                        }
-                        if (s.contains("\"choices\"")) emitted = true
-                        out(s)
-                    }
-                    val (attemptUsage, attemptErr, attemptDiag) = runWithRetry("solo", "solo:exception:no_result") { attempt, result ->
-                        try {
-                            direct(fn, attempt, guarded, endAttemptQueue, result)
-                        } finally {
-                            endAttemptQueue()
-                        }
-                    }
-                    if (cancel?.isCancelled == true || attemptErr == "cancelled") {
-                        onResult(null, "cancelled"); return
-                    }
-                    if (attemptErr == null) { onResult(attemptUsage, null); return }
-                    val failure = attemptErr
-                    usage = attemptUsage
-                    err = failure
-                    val totalMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - attemptStart)
-                    val failureFields = failureLogFields(
-                        region, uid, model, idx + 1, failure, emitted, firstByteMs, totalMs, diag = attemptDiag,
-                    )
-                    if (!quiet) android.util.Log.w(TAG, "直连失败 $failureFields")
-                    if (emitted) {
-                        // 已经吐过正文：不能换 function 重来（会把两段不连贯内容拼进同一个流），如实报错。
-                        // "interrupted" 时传输层已经补过 [DONE]，不能再追一个错误帧。
-                        if (failure != "interrupted") out(errorFrame(soloErrorMessage(failure), "solo_error"))
-                        onResult(null, failure)
-                        return
-                    }
-                    val next = candidates.getOrNull(idx + 1)
-                    if (next != null && isWrongFunctionError(failure) && budget.remaining > 0) {
-                        if (!quiet) android.util.Log.w(TAG, "直连重试 $failureFields nextFunction=$next")
-                        continue
-                    }
-                    break
-                }
-            }
-            if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
-            val finalErr = err ?: budget.lastError ?: "interrupted"
-            out(errorFrame(soloErrorMessage(finalErr), soloErrorCode(finalErr)))
-            onResult(usage, finalErr)
+            out(errorFrame(soloErrorMessage(v5Failure), soloErrorCode(v5Failure)))
+            onResult(v5Usage, v5Failure)
+            return
         } finally {
             if (!quiet) {
                 android.util.Log.i(TAG, "耗时拆分 uid=$uid model=${prepared.optString("config_name")} queueMs=$queueWaitMs execMs=${System.currentTimeMillis() - execStartWallMs} emitted=$emitted err=${finalErr ?: "none"}")
@@ -2115,7 +1981,7 @@ object TraeUpstream {
             val results = ArrayList<Pair<JSONObject?, String?>>()
             chatStreamWithTransports(
                 request, token, uid, region, frames::add, cancel, {}, {}, 1,
-                direct, agent, v5 = v5, quiet = true, wait = wait,
+                agent, v5 = v5, quiet = true, wait = wait,
             ) { u, e -> results.add(u to e) }
             check(results.size == 1) { "自检失败：路由 fake onResult 必须恰好一次" }
             check(hasIdleSlot(region, uid, 1)) { "自检失败：路由 fake 后 AccountGate 未释放" }
@@ -2254,26 +2120,21 @@ object TraeUpstream {
             }
         }
 
-        // 7. SaaS token / SG 区域：保持原 llm_utils_chat 直连，不进 V5/V3；4001 候选 function 重试保留
+        // 7. SaaS token / SG 区域：已不再支持，本地直接拒绝，不出站、不进 V5/V3
         run {
             val payload = android.util.Base64.encodeToString("{\"scope\":\"saas\"}".toByteArray(),
                 android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
-            var v5C = 0; var v3C = 0; var dC = 0
-            route("saas-cn", token = "x.$payload.x",
-                direct = { _, _, out, _, cb -> dC++; out(choice); cb(usage, null) },
+            var v5C = 0; var v3C = 0
+            val saas = route("saas-cn", token = "x.$payload.x",
                 agent = { _, _, cb -> v3C++; cb(null, null) },
                 v5 = { _, _, cb -> v5C++; cb(null, null) })
-            val sg4011 = route("sg-4011", region = TraeRegion.SG,
-                direct = { _, _, _, _, cb -> dC++; cb(null, "solo:4011") },
+            val sg = route("sg-legacy", region = TraeRegion.SG,
                 agent = { _, _, cb -> v3C++; cb(null, null) },
                 v5 = { _, _, cb -> v5C++; cb(null, null) })
-            check(v5C == 0 && v3C == 0 && dC == 2 && sg4011.err == "solo:4011") { "自检失败：SaaS/SG 必须保持原直连路径" }
-            var sg4001 = 0
-            val sgWrongFn = route("sg-4001", region = TraeRegion.SG,
-                direct = { _, _, _, _, cb -> sg4001++; cb(null, "solo:4001") },
-                agent = { _, _, cb -> v3C++; cb(null, null) },
-                v5 = { _, _, cb -> v5C++; cb(null, null) })
-            check(sg4001 == 2 && v3C == 0 && v5C == 0 && sgWrongFn.err == "solo:4001") { "自检失败：SG 4001 function 候选切换保留" }
+            check(v5C == 0 && v3C == 0 && saas.err == "unsupported_account" && sg.err == "unsupported_account" &&
+                errCount(saas.frames) == 1 && errCount(sg.frames) == 1 && doneCount(sg.frames) == 1) {
+                "自检失败：SaaS/SG 账号必须本地拒绝且 0 出站"
+            }
         }
 
         // 8. 取消优先：首帧前取消 0 出站；流中取消不晚发、不回 V3/direct、不补 DONE
@@ -2309,21 +2170,24 @@ object TraeUpstream {
 
         fun route(
             uid: String,
-            region: TraeRegion = TraeRegion.SG,
+            region: TraeRegion = TraeRegion.CN,
             request: JSONObject = base,
             cancel: CancelSignal? = null,
             wait: ((Long) -> Boolean)? = null,
-            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit,
+            direct: (String, Attempt, (String) -> Unit, () -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
+                { _, _, _, _, cb -> cb(null, "agent:empty") },
             agent: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
                 { _, _, result -> result(null, "agent:empty") },
-            v5: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
-                { _, _, result -> result(null, "agent:empty") },
+            v5: ((Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit)? = null,
         ): Triple<List<String>, JSONObject?, String?> {
             val frames = ArrayList<String>()
             val results = ArrayList<Pair<JSONObject?, String?>>()
+            // 旧直连已移除：传输退避自检统一走 V5 通道；仅传 direct 的旧用例把它映射到 V5。
+            val v5Fn: (Attempt, (String) -> Unit, (JSONObject?, String?) -> Unit) -> Unit =
+                v5 ?: { attempt, out, cb -> direct("", attempt, out, {}, cb) }
             chatStreamWithTransports(
                 request, "personal", uid, region, frames::add, cancel, {}, {}, 1,
-                direct, agent, v5 = v5, quiet = true, wait = wait,
+                agent, v5 = v5Fn, quiet = true, wait = wait,
             ) { u, e -> results.add(u to e) }
             check(results.size == 1) { "自检失败：传输退避后 onResult 必须恰好一次" }
             check(hasIdleSlot(region, uid, 1)) { "自检失败：传输退避后 AccountGate 未释放" }
@@ -2403,16 +2267,7 @@ object TraeUpstream {
                 "自检失败：$code 不得进入传输退避"
             }
         }
-        // 4001/4023 仍只走 function 候选切换（不等待、不吃退避）
-        run {
-            var calls = 0
-            val delays = ArrayList<Long>()
-            val r = route("retry-candidate", wait = { delays.add(it); false },
-                direct = { _, _, _, _, cb -> calls++; cb(null, "solo:4001") })
-            check(calls == 2 && delays.isEmpty() && r.third == "solo:4001") {
-                "自检失败：4001 仍只走原 function 候选切换且不等待"
-            }
-        }
+        // 旧直连的 function 候选切换已随直连一起移除（不保留 4001/4023 候选重试）
         // 首事件前静默可重试；首事件后（含排队事件）与 choices 后绝不重放
         run {
             val delays = ArrayList<Long>()
@@ -2446,7 +2301,8 @@ object TraeUpstream {
             val post = route("retry-post-interrupted", wait = { postDelays.add(it); false },
                 direct = { _, attempt, _, _, cb ->
                     postInterruptedCalls++; attempt.onFirstEvent(); cb(null, "interrupted")
-                })
+                },
+                agent = { attempt, _, cb -> attempt.onFirstEvent(); cb(null, "interrupted") })
             check(postInterruptedCalls == 1 && postDelays.isEmpty() && post.third == "interrupted") {
                 "自检失败：首事件后 interrupted 不得重试"
             }
@@ -2475,13 +2331,6 @@ object TraeUpstream {
                 "自检失败：V5 4011 回落 V3 且重试共享请求级预算（v5=$v5Calls v3=$agentCalls d=$directCalls err=${r.third}）"
             }
         }
-        check(
-            soloHttpBodyCode("""{"code":4011,"message":"access_rejected [U002]"}""") == 4011 &&
-                soloHttpBodyCode("""{"code":1001}""") == 1001 &&
-                soloHttpBodyCode("""<html>403 Forbidden</html>""") == -1 &&
-                soloHttpBodyCode("""{"message":"no code"}""") == -1
-        ) { "自检失败：非 2xx bodyCode 提取边界不符" }
-
         // session_id 每请求一次，跨候选/回落/重试保持；客户端显式 session_id 优先
         run {
             val seen = ArrayList<String>()
@@ -2600,28 +2449,9 @@ object TraeUpstream {
         }
     }
 
-    /** 本次直连请求要尝试的 function 顺序（最多 2 个，只在 4001/4023 时换下一个）。 */
-    internal fun soloFunctionCandidates(region: TraeRegion, modelFn: String?): List<String> {
-        val default = region.chatFunction
-        return if (region == TraeRegion.SG) {
-            // 国际服参考项目实测聊天默认 solo_work_lite；模型表若记录其它归属（排除不可聊天的
-            // solo_agent）则作为第二个候选，兼容部分只有 solo_work_remote 可用的模型。
-            val alt = modelFn?.takeIf { it.isNotBlank() && it != AGENT_FUNCTION && it != default } ?: FUNCTION
-            listOf(default, alt).distinct()
-        } else {
-            val first = modelFn?.takeIf { it.isNotBlank() } ?: default
-            val alt = if (first == default) AGENT_FUNCTION else default
-            listOf(first, alt).distinct()
-        }
-    }
-
-    /** 非 2xx 响应体顶层业务码：JSON 取 code（缺失/非 JSON 统一 -1），供识别「HTTP 403 外壳包 4011」。 */
+    /** 非 2xx 响应体顶层业务码（保留给旧错误解析兼容，不再用于直连路由）。 */
     internal fun soloHttpBodyCode(errorBody: String): Int =
         runCatching { JSONObject(errorBody).optInt("code", -1) }.getOrDefault(-1)
-
-    /** 直连流内 4001/4023 = function 与模型不匹配，可换候选 function；1005 是套餐门禁，重试无用。 */
-    internal fun isWrongFunctionError(err: String?): Boolean =
-        err == "solo:4001" || err == "solo:4023"
 
     internal fun soloErrorCode(err: String?): String = when (err) {
         "solo:1005", "agent:1005" -> "model_plan_required"
@@ -2632,6 +2462,7 @@ object TraeUpstream {
         "agent:access_rejected", "agent:4001", "agent:image_remote", "agent:image_invalid",
         "agent:image_too_large", "agent:image_too_many" -> "invalid_request"
         "agent:content_security" -> "content_filter"
+        "unsupported_account" -> "invalid_request_error"
         else -> "upstream_error"
     }
 
@@ -2665,6 +2496,7 @@ object TraeUpstream {
         "agent:empty" -> "Agent 通道未返回有效内容"
         "agent:unfinished" -> "Agent 通道任务未完成且未返回有效内容"
         "agent:ineligible" -> "当前请求不适用该 Agent 通道"
+        "unsupported_account" -> "当前仅支持国服个人账号，国际服（SG）/旧直连与 SaaS 账号已不再支持"
         "local_queue_timeout" -> "本地排队等待超时，当前账号请求较多，请稍后重试"
         "interrupted" -> "上游流式响应中断"
         else -> when {
@@ -2728,176 +2560,6 @@ object TraeUpstream {
     }
 
     /**
-     * 直连（CN/SG 统一 `llm_utils_chat`）：单 POST + SSE。
-     *
-     * ⚠️ **失败时一个字节都不写给客户端**（HTTP 错误与流内 `event:error` 都只回调 [onResult]）：
-     * 由 [chatStream] 决定换候选 function 或统一输出中文错误帧，避免把失败通道的帧混进最终响应。
-     */
-    private fun soloChat(
-        prepared: JSONObject,
-        traeToken: String,
-        uid: String,
-        region: TraeRegion,
-        fn: String,
-        out: (String) -> Unit,
-        onQueue: (Int) -> Unit,
-        onQueueEnd: () -> Unit,
-        cancel: CancelSignal? = null,
-        attempt: Attempt,
-        onResult: (JSONObject?, String?) -> Unit,
-    ) {
-        // 复制一份再补 session_id/function：不污染调用方的 prepared（候选 function 重试还要用它）。
-        // session_id 官方客户端每次都带；缺了"新用户促销"类模型（如 minimax-m4）恒回 2001。
-        // P1-2：session_id 由 RequestBudget 每请求生成一次，跨直连/agent-v3/重试/候选/换号保持。
-        val body = JSONObject(prepared.toString())
-        body.put("session_id", attempt.sessionId)
-        body.put("function", fn)
-        val req = Request.Builder()
-            .url(region.agentHost + EP_CHAT)
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-            .solo(traeToken, stream = true, uid = uid, region = region)
-            .build()
-        val call = client.newCall(req)
-        cancel?.register(call)
-        var reported = false
-        fun report(u: JSONObject?, e: String?) {
-            if (!reported) { reported = true; onResult(u, e) }
-        }
-        val watchdog = FirstEventWatchdog(FIRST_EVENT_TIMEOUT_MS) { runCatching { call.cancel() } }
-        try {
-            call.execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    attempt.diag = diagHeaders(resp.headers)
-                    // 上游风控会把 4011 装进 HTTP 403 的 JSON body：只把内层 code=4011 归一为已有 solo:4011 回落，
-                    // 其它 HTTP 错误保持 solo:http:<status>。日志只记数值 code，不落响应原文（白名单约束不变）。
-                    val bodyCode = soloHttpBodyCode(runCatching { resp.peekBody(2048L).string() }.getOrDefault(""))
-                    android.util.Log.w(TAG, "直连非 2xx http=${resp.code} bodyCode=$bodyCode model=${prepared.optString("config_name")}")
-                    onQueueEnd()
-                    report(null, if (bodyCode == 4011) "solo:4011" else "solo:http:${resp.code}")
-                    return
-                }
-                val br = BufferedReader(InputStreamReader(resp.body!!.byteStream(), Charsets.UTF_8))
-                streamSse(br, out, { u, e ->
-                    report(u, mapSilentError(
-                        e, watchdog.timedOut, attempt.firstEvent,
-                        cancel?.isCancelled == true, "solo:silent",
-                    ))
-                }, onQueue, onQueueEnd, onFirstEvent = {
-                    watchdog.firstEvent()
-                    attempt.onFirstEvent()
-                })
-            }
-        } catch (e: java.io.IOException) {
-            onQueueEnd()
-            report(null, mapSilentError(
-                "solo:exception:${e.javaClass.simpleName}", watchdog.timedOut, attempt.firstEvent,
-                cancel?.isCancelled == true, "solo:silent",
-            ))
-        } finally {
-            watchdog.disarm()
-            cancel?.unregister(call)
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Trae SSE → OpenAI SSE 流式转换（复刻 solosse.go::streamOpts）
-    // ------------------------------------------------------------------
-
-    internal fun streamSse(
-        br: BufferedReader,
-        out: (String) -> Unit,
-        onResult: (JSONObject?, String?) -> Unit,
-        onQueue: (Int) -> Unit = {},
-        onQueueEnd: () -> Unit = {},
-        onFirstEvent: (() -> Unit)? = null,
-    ) {
-        var queueEnded = false
-        fun endQueue() {
-            if (!queueEnded) { queueEnded = true; onQueueEnd() }
-        }
-        val id = "chatcmpl-${System.currentTimeMillis()}"
-        var pendingUsage: JSONObject? = null
-        var lastUsage: JSONObject? = null
-        var sawDone = false
-        var settled = false
-        var wrote = false
-        var firstEventSeen = false
-        /** 本次流里出现过 tool_calls → done 的 finish_reason 要归一为 "tool_calls"（见下）。 */
-        var sawToolCall = false
-        val ev = SseState()
-
-        fun settle(usage: JSONObject?, err: String?) {
-            if (!settled) { settled = true; onResult(usage, err) }
-        }
-
-        fun writeChunk(delta: JSONObject, finish: String?) {
-            val choice = JSONObject().put("index", 0)
-            if (finish != null) choice.put("finish_reason", finish)
-            val chunk = JSONObject()
-                .put("id", id)
-                .put("object", "chat.completion.chunk")
-                .put("created", System.currentTimeMillis() / 1000)
-                .put("model", "")
-                .put("choices", JSONArray().put(choice))
-            choice.put("delta", delta)
-            // 缓存字段归一：客户端按 OpenAI 命名读 cached_tokens，上游用的是自家命名，
-            // 不转换的话客户端「缓存命中」恒为 0%（见 normalizeUsage）。
-            // 先取到局部变量再判空：pendingUsage 在闭包里被改，直接判空过不了 smart cast。
-            val pu = pendingUsage
-            if (pu != null) { chunk.put("usage", normalizeUsage(pu)); pendingUsage = null }
-            wrote = true
-            out("data: ${chunk.toString()}\n\n")
-        }
-        fun writeDONE() = out("data: [DONE]\n\n")
-
-        while (true) {
-            val line = br.readLine() ?: break
-            val v = ev.scan(line) ?: continue
-            if (!firstEventSeen) { firstEventSeen = true; onFirstEvent?.invoke() }
-            when (v.event) {
-                "output" -> {
-                    // 上游开始吐正文（含思考/工具帧）就说明已经离开排队阶段，立刻收起排队态。
-                    endQueue()
-                    val delta = JSONObject()
-                    if (v.response.isNotEmpty()) delta.put("content", v.response)
-                    if (v.reasoning.isNotEmpty()) delta.put("reasoning_content", v.reasoning)
-                    if (v.toolCallsRaw != null) {
-                        val tc = stripSoloTools(v.toolCallsRaw!!)
-                        if (tc != null) { delta.put("tool_calls", tc); sawToolCall = true }
-                    }
-                    if (delta.length() > 0) writeChunk(delta, null)
-                }
-                "token_usage" -> { pendingUsage = v.usage; lastUsage = v.usage }
-                // 排队（2026-12-16 实测 Kuka-T）：上游先发 queue_begin，再每 3 秒发一次带 position 的
-                // request_wait_in_queue（名次会变），之后只有 progress_notice 心跳、**正文一个字节都不发**。
-                // 不提示的话用户看到的就是"一直不返回"。position = 你的名次，前面还排着 position-1 个。
-                // 每次名次变化都回调 [onQueue]（App 侧负责 20 秒节拍、多请求合并、App 外底部弹窗），
-                // 不写进回复正文。
-                "request_wait_in_queue" -> if (v.queuePosition > 0L) {
-                    val ahead = (v.queuePosition - 1).coerceAtLeast(0L)
-                    onQueue(ahead.toInt())
-                }
-                "done" -> {
-                    endQueue()
-                    // 上游在带工具调用时也发 finish_reason:"stop"（实测），但 OpenAI 规范要求
-                    // 这里是 "tool_calls" —— 客户端（Claude Code/Cursor）靠它决定「该执行工具了」，
-                    // 收到 "stop" 会直接结束对话、工具永不执行。有 tool_calls 就归一为 "tool_calls"。
-                    val fin = if (sawToolCall) "tool_calls" else v.finishReason
-                    writeChunk(JSONObject(), fin); writeDONE(); sawDone = true; settle(lastUsage, null)
-                }
-                // 不写错误帧（4011/额度/参数错都只回调）：由 chatStream 决定换候选 function 或统一补中文错误帧。
-                // **必须立刻收工**：上游在 error 之后还会补一个 `event:done`（实测），照读会把
-                // 那个 done 帧也写给客户端 —— 既让上层误判"已经吐过正文"而放弃当前处理，
-                // 又把失败通道的帧混进最终响应（表现为 HTTP 200 + 空内容）。
-                "error" -> { endQueue(); sawDone = true; settle(null, "solo:${v.errorCode}"); return }
-            }
-        }
-        // 上游中断幂等兜底：只有已经吐过正文才补 [DONE]（否则由 chatStream 统一补错误帧）。
-        endQueue()
-        if (!sawDone) { if (wrote) writeDONE(); settle(null, "interrupted") }
-    }
-
-    /**
      * 把上游 token_usage 的缓存字段归一成 OpenAI 规范形状。
      *
      * 为什么要做：Trae 的 usage 用自家/Anthropic 命名（`cache_read_input_tokens`），
@@ -2944,97 +2606,6 @@ object TraeUpstream {
         "cached_tokens", "cache_read_input_tokens", "cache_read_tokens",
         "prompt_cache_hit_tokens", "input_cache_read_tokens",
     )
-
-    private fun stripSoloTools(raw: Any): JSONArray? {
-        val arr = when (raw) {
-            is JSONArray -> raw
-            is JSONObject -> JSONArray().put(raw)
-            else -> return null
-        }
-        val out = JSONArray()
-        for (i in 0 until arr.length()) {
-            val call = arr.optJSONObject(i) ?: continue
-            if (!call.isNull("function_call")) {
-                call.put("function", call.get("function_call"))
-                call.remove("function_call")
-            }
-            val fn = call.optJSONObject("function")
-            if (fn != null) { fn.remove("namespace"); fn.remove("partial_arguments") }
-            // 上游按 OpenAI 那样**分片**下发 tool_calls：首帧带 id/type/name，
-            // 后续帧只带 index + arguments 片段（实测）。后续帧里上游会给空的 id/type/name，
-            // 空字符串不是合法 OpenAI 分片内容（客户端可能当成"另一个工具"或覆盖首帧），去掉。
-            if (call.optString("id", "").isEmpty()) call.remove("id")
-            if (call.optString("type", "").isEmpty()) call.remove("type")
-            if (fn != null && fn.optString("name", "").isEmpty()) fn.remove("name")
-            out.put(call)
-        }
-        return out
-    }
-
-    // ------------------------------------------------------------------
-    // SSE 行状态机（复刻 solosse.go::sseState + scanLine + ParseSOLOLine）
-    // ------------------------------------------------------------------
-
-    private class SseResult {
-        var event = ""
-        var response = ""
-        var reasoning = ""
-        var toolCallsRaw: Any? = null
-        var usage: JSONObject? = null
-        var finishReason = ""
-        var errorCode = 0L
-        var errorMessage = ""
-        var queuePosition = 0L
-    }
-
-    private class SseState {
-        var event = ""
-        var data = StringBuilder()
-
-        fun reset() { event = ""; data.setLength(0) }
-
-        /** 逐行喂入；仅当一行事件闭合（空行）时返回结果，否则 null。 */
-        fun scan(line: String): SseResult? {
-            when {
-                line.isEmpty() -> {
-                    if (event.isEmpty()) { reset(); return null }
-                    val r = parse(event, data.toString())
-                    reset()
-                    return r
-                }
-                line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                line.startsWith("data:") -> data.append(line.removePrefix("data:"))
-                line.startsWith(":") -> {} // 注释行
-            }
-            return null
-        }
-
-        private fun parse(eventName: String, dataLine: String): SseResult {
-            val r = SseResult()
-            r.event = eventName.trim()
-            if (dataLine.isEmpty()) return r
-            val raw = try { JSONObject(dataLine) } catch (_: Exception) { return r }
-            when (r.event) {
-                "output" -> {
-                    r.response = raw.optString("response", "")
-                    // 必须是「真字符串」才取：optString 会把 JSON null 变成字面量 "null"
-                    // 发给客户端（实测踩过，每帧都挂着 "reasoning_content":"null"）。
-                    // reference solosse.go:82 用的是 raw["reasoning_content"].(string) 类型断言，
-                    // 非字符串一律落空 → 这里等价地判 isString。
-                    r.reasoning = (raw.opt("reasoning_content") as? String).orEmpty()
-                    if (raw.has("tool_calls") && !raw.isNull("tool_calls")) r.toolCallsRaw = raw.get("tool_calls")
-                }
-                "token_usage" -> r.usage = raw
-                "request_wait_in_queue" -> r.queuePosition = raw.optLong("position", 0L)
-                "done" -> r.finishReason = raw.optString("finish_reason", "")
-                "error" -> {
-                    r.errorCode = raw.optLong("code", 0)
-                    r.errorMessage = raw.optString("message", "")
-                }
-            }
-            return r
-        }
-    }
 
     /**
      * OpenAI 规范的流内错误帧：`data: {"error":{…}}` + `[DONE]`。

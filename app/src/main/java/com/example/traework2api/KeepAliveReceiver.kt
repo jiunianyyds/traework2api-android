@@ -27,9 +27,10 @@ import android.util.Log
  * am_proc_died: [0,17691,com.example.traework2api,200,4]
  * ```
  *
- * ## 与看门狗的关系
+ * ## 现在是唯一的 15 分钟周期保活闹钟
  *
- * **并联，不是替代**。两者周期都是 15 分钟、独立计时（request code 不同），互不覆盖。
+ * 服务内原有的第二条看门狗闹钟已删除：两条周期相同、互相重叠只会多一次唤醒。
+ * 保留进程外 BroadcastReceiver 这条（系统到点仍会拉起 App 进程投递广播，更抗厂商清理）。
  *
  * ## 只在"用户希望它跑"时才拉起
  *
@@ -47,7 +48,7 @@ class KeepAliveReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "KeepAliveReceiver"
 
-        /** 闹钟 request code。与 [GatewayService] 内的看门狗用不同的号，两者互不覆盖。 */
+        /** 闹钟 request code（进程外唤醒闹钟是当前唯一的 15 分钟保活闹钟）。 */
         private const val REQUEST = 8802
 
         /**
@@ -101,17 +102,10 @@ class KeepAliveReceiver : BroadcastReceiver() {
         /**
          * 自检：把两条"必须成立"的约定钉住。
          *
-         * 不测真实的 AlarmManager（要真机、且会污染用户的闹钟表），
-         * 只钉**代码层面**容易改错的点：
-         *
-         *  1. 闹钟 request code 不能与 [GatewayService] 的看门狗撞号 ——
-         *     撞了会互相覆盖，表现为"只有一个兜底生效"，极难排查。
-         *  2. 周期必须是 15 分钟级（不能排得比 Doze 允许的更密，那会被系统丢弃）。
+         * 1. 周期必须是 15 分钟级（不能排得比 Doze 允许的更密，那会被系统丢弃）。
+         * 2. ACTION 必须与 AndroidManifest 里 receiver 的 intent-filter 一致。
          */
         fun selfCheck() {
-            check(REQUEST != 8789) {
-                "自检失败：唤醒闹钟的 request code 不能与 GatewayService 的看门狗(8789)撞号"
-            }
             check(INTERVAL_MS >= 9 * 60_000L) {
                 "自检失败：唤醒周期不能短于 9 分钟（Doze 下 setExactAndAllowWhileIdle 的允许间隔）"
             }

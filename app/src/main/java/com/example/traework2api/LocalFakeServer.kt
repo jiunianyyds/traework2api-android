@@ -153,7 +153,8 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
             err.contains("4011") || err.contains("http:429") || err.contains(":3004") || err.contains(":4017") ||
                 err.contains("4008") || err.contains(":1008") -> 429 to "rate_limit"
             err.contains("context_too_long") || err.contains(":4026") || err.contains("compaction_required") ||
-                err.contains(":4044") || err.contains(":4001") || err.contains("http:400") -> 400 to "invalid_request_error"
+                err.contains(":4044") || err.contains(":4001") || err.contains("http:400") ||
+                err.contains("unsupported_account") -> 400 to "invalid_request_error"
             err.contains("http:401") -> 401 to "authentication_error"
             err.contains("1005") || err.contains("content_security") -> 403 to "permission_error"
             else -> 502 to "upstream_error"

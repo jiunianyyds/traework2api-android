@@ -32,8 +32,8 @@ import android.util.Log
  * **第二层：国产 ROM（ColorOS / MIUI / EMUI）适配** —— 这层才是真机上的命门。
  * 厂商的省电策略会**无视 START_STICKY 直接强杀**前台服务，所以必须有补偿：
  *  5. `onTaskRemoved` —— 从最近任务划掉时立刻拉回；被后台启动限制拦住就挂精确闹钟兜底
- *  6. **AlarmManager 看门狗**（15 分钟）—— 只有 `setExactAndAllowWhileIdle` 能在 Doze 下
- *     把进程叫醒。用 15 分钟间隔：更密会被 ColorOS 判定异常唤醒而拦截，反而更不可靠
+ *  6. **进程外 AlarmManager 闹钟**（[KeepAliveReceiver]，15 分钟）—— 只有 `setExactAndAllowWhileIdle` 能在 Doze 下
+ *     把进程叫醒；服务被厂商清理后由它拉起（不再保留服务内的第二条看门狗闹钟）。
  *  7. `should_run` **持久化用户意图** —— 区分"用户主动关了"和"被系统杀了"，
  *     否则会出现"我都关了它怎么又自己开了"
  *  8. **进程外 KeepAliveReceiver 广播闹钟**（15 分钟，独立 request code）—— 厂商清理可能
@@ -59,16 +59,8 @@ class GatewayService : Service() {
 
         /** 通知栏「停止」按钮走这条 —— 不必为了停服务而打开 App。 */
         const val ACTION_STOP = "com.example.traework2api.STOP"
-        /** 看门狗闹钟动作：被它唤醒时只需确认前台服务与唤醒锁仍在。 */
-        const val ACTION_WATCHDOG = "com.example.traework2api.WATCHDOG"
         /** 保活闹钟（[KeepAliveReceiver]）拉起服务时带的 action，用于 onStartCommand 校验用户意图。 */
         const val ACTION_KEEPALIVE = "com.example.traework2api.KEEPALIVE"
-
-        /**
-         * 看门狗轮询间隔 15 分钟。**别调小**：更频繁会被 ColorOS 判定为异常唤醒而拦截，
-         * 结果比 15 分钟还不可靠。
-         */
-        private const val WATCHDOG_INTERVAL_MS = 15 * 60_000L
 
         /**
          * 唤醒锁**永久持有**（不设超时）。
@@ -78,7 +70,6 @@ class GatewayService : Service() {
          * 厂商省电"异常耗电优先清理"主要针对无前台服务的裸锁，我们有 FGS 兜底。
          */
         private const val WAKELOCK_TIMEOUT_MS = Long.MAX_VALUE
-        private const val WATCHDOG_REQUEST = 8789
         private const val TASK_REMOVED_REQUEST = 8790
 
         /** 用户意图持久化：true = 用户希望服务处于运行状态。 */
@@ -155,14 +146,13 @@ class GatewayService : Service() {
             // 用户主动停止 → 不允许系统再拉起来（否则会"关了又自己开"）。
             return START_NOT_STICKY
         }
-        // 看门狗/保活闹钟唤醒时，用户可能已经主动停止（cancelWatchdog / KeepAliveReceiver.cancel
+        // 保活闹钟唤醒时，用户可能已经主动停止（KeepAliveReceiver.cancel
         // 只能取消**还没发**的闹钟，已经离开 AlarmManager 在投递路上的 Intent 拦不住）—— 此时必须
         // 拒绝重启，否则 onStartCommand 末尾的 markShouldRun(true) 会把用户刚写入的
         // should_run=false 又翻回 true，出现"手动停止后服务自己又开了"。
         // 用户从界面点启动的 Intent 不带 action，不在此列。
         if (intent?.action != null && !shouldRun(applicationContext)) {
             Log.i(TAG, "闹钟唤醒（${intent.action}），但用户已停止服务 → 不拉起")
-            cancelWatchdog()
             KeepAliveReceiver.cancel(this)
             // 保活闹钟用 startForegroundService 拉起时，必须先 startForeground 再停：
             // 只 stopSelf 不调 startForeground，系统仍会抛 ForegroundServiceDidNotStartInTimeException
@@ -188,7 +178,6 @@ class GatewayService : Service() {
         if (!Gateway.start(applicationContext)) {
             Log.e(TAG, "网关启动失败，服务收摊：${Gateway.lastStartError}")
             running = false
-            cancelWatchdog()
             KeepAliveReceiver.cancel(this)
             releaseWakeLock()
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -199,10 +188,8 @@ class GatewayService : Service() {
         }
         markShouldRun(applicationContext, true)
         running = true
-        // 每次进入都续期看门狗，防止闹钟一次性触发后再无兜底。
-        scheduleWatchdog()
-        // 同时续挂**进程外**唤醒闹钟（独立 BroadcastReceiver），作为厂商清理场景的额外兜底
-        // （见 KeepAliveReceiver 的注释）。
+        // 只保留一条进程外唤醒闹钟（KeepAliveReceiver），不再额外挂服务内看门狗。
+        // KeepAliveReceiver 每次触发都会续挂下一轮，作为厂商清理场景的兜底。
         KeepAliveReceiver.schedule(this)
         // 边缘悬浮签：网关运行期间常驻（持有可见 overlay 的进程是 PERCEPTIBLE，
         // cached-app freezer 不冻 —— vivo 息屏冻网的治本解）。没有权限时静默不显示。
@@ -237,7 +224,6 @@ class GatewayService : Service() {
             Log.w(TAG, "后台拉起被拦，退化为精确闹钟")
             scheduleAlarm(TASK_REMOVED_REQUEST, 5_000L, "划掉后兜底")
         }
-        scheduleWatchdog()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -265,9 +251,7 @@ class GatewayService : Service() {
     private fun stopNow() {
         running = false
         markShouldRun(applicationContext, false)
-        // 必须撤掉看门狗，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
-        cancelWatchdog()
-        // 进程外闹钟同理要撤，否则它会在 15 分钟后把服务拉回来。
+        // 必须撤掉进程外唤醒闹钟，否则 15 分钟后会被闹钟莫名拉起来（"关了又自己开"）。
         KeepAliveReceiver.cancel(this)
         Gateway.stop()
         FloatingTag.setRunning(false)
@@ -277,26 +261,15 @@ class GatewayService : Service() {
     }
 
     // ------------------------------------------------------------------
-    // 看门狗 / 闹钟兜底
+    // 闹钟兜底（仅划掉最近任务时的 5 秒补拉；15 分钟周期由 KeepAliveReceiver 负责）
     // ------------------------------------------------------------------
-
-    /**
-     * 看门狗：定时用 AlarmManager 检查服务是否还活着。
-     *
-     * 为什么需要它：一加/OPPO 的 ColorOS 会在锁屏、长时间待机或内存回收时直接干掉前台服务，
-     * **且会无视 START_STICKY 不重启** —— 只有 AlarmManager 的 `setExactAndAllowWhileIdle`
-     * 能在 Doze 下把进程叫醒。每次唤醒时若服务已不在，onStartCommand 会把它重新拉起来。
-     */
-    private fun scheduleWatchdog() {
-        scheduleAlarm(WATCHDOG_REQUEST, WATCHDOG_INTERVAL_MS, "看门狗")
-    }
 
     private fun scheduleAlarm(request: Int, delayMs: Long, label: String) {
         runCatching {
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val pi = PendingIntent.getService(
                 this, request,
-                Intent(this, GatewayService::class.java).setAction(ACTION_WATCHDOG),
+                Intent(this, GatewayService::class.java).setAction(ACTION_KEEPALIVE),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val at = SystemClock.elapsedRealtime() + delayMs
@@ -314,33 +287,15 @@ class GatewayService : Service() {
         }.onFailure { Log.w(TAG, "$label 调度失败", it) }
     }
 
-    private fun cancelWatchdog() {
-        runCatching {
-            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            am.cancel(
-                PendingIntent.getService(
-                    this, WATCHDOG_REQUEST,
-                    Intent(this, GatewayService::class.java).setAction(ACTION_WATCHDOG),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-                )
-            )
-            Log.i(TAG, "看门狗已取消")
-        }.onFailure { Log.w(TAG, "看门狗取消失败", it) }
-    }
-
     // ------------------------------------------------------------------
     // 唤醒锁
     // ------------------------------------------------------------------
 
     /**
      * 部分唤醒锁（不计数模式，服务停止时统一释放）。
-     *
-     * 带 10 分钟超时而不是无限期持有：长时间死锁会被 ROM 的省电策略判为异常耗电目标而
-     * **优先清理**，与保活初衷相反；超时后由 15 分钟的看门狗自动续期，既保持"始终持锁"，
-     * 又不会留下一个无人回收的永久锁。
+     * 服务运行期间持续持有，避免息屏后进程被 Cached App Freezer 冻结导致网关假死。
      */
     private fun acquireWakeLock() {
-        // 已持有且未过期就跳过；带超时的锁过期后 isHeld 会变回 false，下次唤醒自动续上。
         if (wakeLock?.isHeld == true) return
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
