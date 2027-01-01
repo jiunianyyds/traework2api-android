@@ -121,9 +121,10 @@ object Gateway {
         routePrefs(ctx).edit().putBoolean(KEY_LAN_ACCESS, enabled).apply()
     }
 
-    /** 自动选号候选：受支持区域（当前为国服）、未冷却、且不是"需重新登录"的死号。 */
-    internal fun isChooserCandidate(ctx: Context, meta: TraeAuthStore.AccountMeta): Boolean =
+    /** 自动选号候选：受支持区域（当前为国服）、未全局冷却、该模型未 4011 冷却、且不是"需重新登录"的死号。 */
+    internal fun isChooserCandidate(ctx: Context, meta: TraeAuthStore.AccountMeta, model: String = ""): Boolean =
         meta.region.isSupported && !CreditMonitor.isDemoted(meta.uid) &&
+            !CreditMonitor.isModelCooled(meta.uid, model) &&
             !TokenRenewal.isBlocked(ctx, meta)
 
     fun start(ctx: Context): Boolean {
@@ -175,7 +176,7 @@ object Gateway {
         // 故障转移：上游**还没吐正文**就失败（token 死了的 401 / 限流 429 / 5xx）时换另一个账号重试一次。
         // 换号会**真的切过去并持久化** —— 否则下一个请求还拿同一个死账号去撞墙。
         // 过滤 CreditMonitor 标了冷却的账号：它刚因低余额被切走，换回它只会让账号来回跳。
-        s.failoverProvider = failover@{ failedUid, err ->
+        s.failoverProvider = failover@{ failedUid, err, model ->
             if (!isFailoverEnabled(app)) return@failover null
             // 按错误类型决定处置：限流（429）要顺手把这个账号标冷却，
             // 否则换号只是把同一个尖峰挪到另一个账号上，下一轮又选回它。
@@ -186,7 +187,8 @@ object Gateway {
             }
             val next = TraeAuthStore.pickFailoverCandidate(
                 TraeAuthStore.list(app).filterNot {
-                    CreditMonitor.isDemoted(it.uid) || TokenRenewal.isBlocked(app, it)
+                    CreditMonitor.isDemoted(it.uid) || CreditMonitor.isModelCooled(it.uid, model) ||
+                        TokenRenewal.isBlocked(app, it)
                 },
                 failedUid,
             ) ?: return@failover null
@@ -223,11 +225,11 @@ object Gateway {
         }
         // 多账号优先选空闲账号；全部满载时选排队人数更少的账号。只取本次请求用的凭证，不切 active。
         // 候选必须同时满足：受支持区域（当前仅国服）、未冷却、能取得非空 token；无效候选继续尝试下一个。
-        s.accountChooser = choose@{ current, limit ->
+        s.accountChooser = choose@{ current, limit, model ->
             if (!isTempSelectEnabled(app)) return@choose null
             if (!current.region.isSupported) return@choose null
             val usable = runCatching { TraeAuthStore.list(app) }.getOrDefault(emptyList())
-                .filter { isChooserCandidate(app, it) }
+                .filter { isChooserCandidate(app, it, model) }
             if (usable.isEmpty()) return@choose null
             val curUsable = usable.firstOrNull { it.uid == current.uid }
             // 当前号仍可用且有空槽 → 保持当前号；当前号已冷却 → 即使只剩 1 个可用号也要切过去。
@@ -313,6 +315,13 @@ object Gateway {
         check(listOf(sgMeta, cnMeta).filter { isChooserCandidate(ctx, it) } == listOf(cnMeta)) {
             "自检失败：国际服账号不得进入自动选号候选"
         }
+        val coolModel = "selfcheck-cool-model"
+        val otherModel = "selfcheck-other-model"
+        CreditMonitor.markModelCooldown(cnMeta.uid, coolModel)
+        check(!isChooserCandidate(ctx, cnMeta, coolModel) && isChooserCandidate(ctx, cnMeta, otherModel)) {
+            "自检失败：账号×模型 4011 冷却只应屏蔽该模型，不影响同账号其它模型"
+        }
+        CreditMonitor.clearModelCooldown(cnMeta.uid, coolModel)
         check(!ROUTE_SWITCH_DEFAULT && !LAN_ACCESS_DEFAULT && KEY_TEMP_SELECT != KEY_FAILOVER &&
             KEY_LAN_ACCESS != KEY_FAILOVER && KEY_LAN_ACCESS != KEY_TEMP_SELECT) {
             "自检失败：转发选号/局域网访问默认关闭且键名独立"

@@ -3,6 +3,13 @@
 本文件**只追加**，记「改了哪个文件 / 改了什么 / 为什么」。
 UI 规范看 `docs/UI现状清单.md`，本文件只是改动流水。（原引的 `交接文档.md` 已于 0.4.7 清理删除）
 
+## [0.4.95] - 2027-01-01
+`versionName` 0.4.94 → **0.4.95**、`versionCode` 98 → **99**。
+
+1. **账号×模型 4011 冷却（封顶 15 分钟）**：`CreditMonitor` 新增 `modelCooldowns`（键 `uid\0model`，最多 256 项）、`markModelCooldown/isModelCooled/clearModelCooldown`；`TraeUpstream` 最终终态为 `agent:4011` / `agent:4011_denied` 时记该账号×模型冷却，成功后清除；不影响同账号其它模型。`Gateway.isChooserCandidate(meta, model)`、`accountChooser` 与 `failoverProvider`（签名新增 model）都跳过当前模型的冷却账号，临时选号/失败换号自动改选其它可用号；单账号或仅一个候选时不会因此拒绝请求。自检新增冷却边界/模型隔离/封顶断言及真编排“两端 4011 失败→写冷却→后续成功清除”用例、候选过滤断言。
+2. **同设备/同网络多账号拒访熔断**：`CreditMonitor.noteDeniedUid` 统计窗口（2 分钟）内不同 uid 的最终 `4011/4011_denied/access_rejected/http:403` 失败，达到 2 个不同账号即熔断 5 分钟；`LocalFakeServer.streamingChat` 熔断期间直接回 HTTP 429 JSON（`rate_limit`），不再请求上游；自检覆盖“同号重复不触发/2 个不同号触发/5 分钟自动恢复/超窗口不触发”，并只在非 quiet 的真实转发路径记录，自检不污染运行时状态。
+3. **验证与产物**：`build-apk.ps1` 成功；MuMu 安装 0.4.95 冷启动 `TraeUpstream: 上游自检全部通过`、`网关已启动，仅本机 127.0.0.1:8787`，无熔断误触发日志；真号 `deepseek-v4.1-flash-1214` 流式请求 200 + `[DONE]`。APK：`out/TraeWork2API-0.4.95-debug.apk`（2662758 字节，SHA-256 `88FB7DD14A660EEF710C3E31EABC2D3267A2E24E20B21519B7084F7D2DFC7120`）。未推送 GitHub。
+
 ## [0.4.94] - 2027-01-01
 `versionName` 0.4.93 → **0.4.94**、`versionCode` 97 → **98**。
 

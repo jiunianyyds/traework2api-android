@@ -152,6 +152,17 @@ object CreditMonitor {
     private val main = Handler(Looper.getMainLooper())
     private val readings = ConcurrentHashMap<String, Reading>()
     private val demotedUntil = ConcurrentHashMap<String, Long>()
+    /** 账号×模型粒度的 4011 冷却：同一账号 A 的模型 M 被拒，不影响该账号的其它模型。 */
+    private val modelCooldowns = ConcurrentHashMap<String, Long>()
+    private const val MODEL_COOLDOWN_MS = 15 * 60_000L
+    private const val MAX_MODEL_COOLDOWN_ENTRIES = 256
+
+    /** 同设备/同网络多账号连续被 4011/403 拒绝的熔断窗口：2 分钟内 >=2 个不同 uid → 暂停 5 分钟。 */
+    private val deniedUids = ConcurrentHashMap<String, Long>()
+    @Volatile private var ipRiskOpenUntil = 0L
+    internal const val IP_RISK_WINDOW_MS = 2 * 60_000L
+    internal const val IP_RISK_FUSE_MS = 5 * 60_000L
+    internal const val IP_RISK_DISTINCT_UIDS = 2
 
     /** 磁盘快照只装一次（[prime] 幂等靠它）。 */
     @Volatile private var primed = false
@@ -402,6 +413,70 @@ object CreditMonitor {
     fun markCooldown(uid: String) {
         if (uid.isBlank()) return
         demote(uid)
+    }
+
+    private fun modelCooldownKey(uid: String, model: String) = "$uid\u0000$model"
+
+    /**
+     * 按账号×模型冷却（上游 4011 / 4011_denied）：封顶 [MODEL_COOLDOWN_MS]（15 分钟）。
+     * 只影响“给该账号分配该模型”的选号，不冻结账号本身；换号/临时选号会自动优先别的账号。
+     */
+    fun markModelCooldown(
+        uid: String, model: String,
+        now: Long = System.currentTimeMillis(),
+        durationMs: Long = MODEL_COOLDOWN_MS,
+    ) {
+        if (uid.isBlank() || model.isBlank()) return
+        // ponytail: 表满时整体清空，最坏只丢一次冷却（15 分钟后自然过期），不引入 LRU 依赖。
+        if (modelCooldowns.size >= MAX_MODEL_COOLDOWN_ENTRIES && !modelCooldowns.containsKey(modelCooldownKey(uid, model))) {
+            modelCooldowns.clear()
+        }
+        modelCooldowns[modelCooldownKey(uid, model)] = now + durationMs.coerceIn(1_000L, MODEL_COOLDOWN_MS)
+    }
+
+    fun isModelCooled(uid: String, model: String, now: Long = System.currentTimeMillis()): Boolean {
+        if (uid.isBlank() || model.isBlank()) return false
+        val key = modelCooldownKey(uid, model)
+        val until = modelCooldowns[key] ?: return false
+        if (now >= until) {
+            modelCooldowns.remove(key, until)
+            return false
+        }
+        return true
+    }
+
+    fun clearModelCooldown(uid: String, model: String) {
+        if (uid.isBlank() || model.isBlank()) return
+        modelCooldowns.remove(modelCooldownKey(uid, model))
+    }
+
+    /**
+     * 记录一次最终 4011/403 拒访。若 [IP_RISK_WINDOW_MS] 内出现 >= [IP_RISK_DISTINCT_UIDS] 个不同账号，
+     * 认为同设备/同网络已触发上游风控，熔断 [IP_RISK_FUSE_MS]，避免继续拿其它账号撞墙扩大风控。
+     */
+    fun noteDeniedUid(uid: String, now: Long = System.currentTimeMillis()) {
+        if (uid.isBlank()) return
+        val cutoff = now - IP_RISK_WINDOW_MS
+        for ((k, v) in deniedUids) if (v < cutoff) deniedUids.remove(k, v)
+        deniedUids[uid] = now
+        if (deniedUids.size >= IP_RISK_DISTINCT_UIDS) {
+            ipRiskOpenUntil = maxOf(ipRiskOpenUntil, now + IP_RISK_FUSE_MS)
+            deniedUids.clear()
+            // 自检用合成时间戳运行时不刷误导性运行日志
+            if (now >= System.currentTimeMillis() - 60_000L) {
+                Log.w(TAG, "同设备/网络多账号连续被 4011/403 拒绝，暂停转发 5 分钟")
+            }
+        }
+    }
+
+    fun ipRiskRemainingMs(now: Long = System.currentTimeMillis()): Long =
+        (ipRiskOpenUntil - now).coerceAtLeast(0L)
+
+    fun isIpRiskOpen(now: Long = System.currentTimeMillis()): Boolean = ipRiskRemainingMs(now) > 0
+
+    internal fun resetIpRiskStateForSelfCheck() {
+        deniedUids.clear()
+        ipRiskOpenUntil = 0L
     }
 
     // ------------------------------------------------------------------
@@ -827,6 +902,44 @@ object CreditMonitor {
      */
     fun selfCheck() {
         check(TICK_MS == 5 * 60_000L) { "自检失败：积分轮询间隔应为 5 分钟（防高频上游请求）" }
+        run {
+            val uid = "model-cool-self-check"
+            val t0 = 1_000_000L
+            modelCooldowns.clear()
+            markModelCooldown(uid, "m1", now = t0, durationMs = MODEL_COOLDOWN_MS)
+            check(isModelCooled(uid, "m1", t0 + MODEL_COOLDOWN_MS - 1) &&
+                !isModelCooled(uid, "m1", t0 + MODEL_COOLDOWN_MS) &&
+                !isModelCooled(uid, "m2", t0 + 1) && !isModelCooled("other-$uid", "m1", t0 + 1)) {
+                "自检失败：账号×模型冷却边界/模型隔离不对"
+            }
+            markModelCooldown(uid, "m1", now = t0, durationMs = 24 * 60 * 60_000L)
+            check(!isModelCooled(uid, "m1", t0 + MODEL_COOLDOWN_MS + 1)) {
+                "自检失败：账号×模型冷却必须封顶 15 分钟"
+            }
+            markModelCooldown(uid, "m2", now = t0)
+            clearModelCooldown(uid, "m2")
+            check(!isModelCooled(uid, "m2", t0 + 1)) { "自检失败：成功后应清除账号×模型冷却" }
+            modelCooldowns.clear()
+        }
+        run {
+            val t0 = 1_000L
+            resetIpRiskStateForSelfCheck()
+            noteDeniedUid("risk-a", t0)
+            noteDeniedUid("risk-a", t0 + 1)
+            check(!isIpRiskOpen(t0 + 2)) { "自检失败：同一账号重复 4011 不应触发同网络熔断" }
+            noteDeniedUid("risk-b", t0 + 3)
+            check(isIpRiskOpen(t0 + 3) && ipRiskRemainingMs(t0 + 3) == IP_RISK_FUSE_MS &&
+                !isIpRiskOpen(t0 + 3 + IP_RISK_FUSE_MS)) {
+                "自检失败：2 分钟内 2 个不同账号被拒应熔断 5 分钟并按时恢复"
+            }
+            resetIpRiskStateForSelfCheck()
+            noteDeniedUid("risk-a", t0)
+            noteDeniedUid("risk-b", t0 + IP_RISK_WINDOW_MS + 1)
+            check(!isIpRiskOpen(t0 + IP_RISK_WINDOW_MS + 2)) {
+                "自检失败：超过 2 分钟窗口的不同账号拒访不应触发熔断"
+            }
+            resetIpRiskStateForSelfCheck()
+        }
         check(!shouldSwitch(null, 100, true)) { "自检失败：余额未知（null）不得触发换号" }
         check(shouldSwitch(100, 100, true)) { "自检失败：余额等于阈值应触发换号" }
         check(!shouldSwitch(101, 100, true)) { "自检失败：余额高于阈值不得触发换号" }

@@ -1848,7 +1848,20 @@ object TraeUpstream {
     ) {
         // 终态错误只认最后一次 onResult 回调（回落成功时 err=null），不能把中间直连错误码当最终结果写日志。
         var finalErr: String? = null
-        val onResult: (JSONObject?, String?) -> Unit = { u, e -> finalErr = e; onResultRaw(u, e) }
+        val onResult: (JSONObject?, String?) -> Unit = { u, e ->
+            val modelName = prepared.optString("config_name", prepared.optString("model"))
+            if (uid.isNotBlank() && modelName.isNotBlank()) {
+                if (e == null) CreditMonitor.clearModelCooldown(uid, modelName)
+                else if (region == TraeRegion.CN && isModelDeniedError(e)) CreditMonitor.markModelCooldown(uid, modelName)
+            }
+            // 真实运行路径的最终拒访才计入同设备/同网络熔断；自检/quiet 路由不污染运行时状态。
+            if (!quiet && e != null && region == TraeRegion.CN && uid.isNotBlank() &&
+                (isModelDeniedError(e) || e == "agent:access_rejected" || e == "agent:http:403")) {
+                CreditMonitor.noteDeniedUid(uid)
+            }
+            finalErr = e
+            onResultRaw(u, e)
+        }
         val budget = cancel?.requestBudget ?: RequestBudget()
         if (cancel?.isCancelled == true) { onResult(null, "cancelled"); return }
         if (budget.remaining <= 0) {
@@ -2157,6 +2170,25 @@ object TraeUpstream {
                 "自检失败：V3 兜底成功后同账号×模型 1 小时内应优先 V3（v5=$v5C v3=$v3C）"
             }
             TraeAgentV3Upstream.clearPreference(TraeRegion.CN, "v5-pref", model = "glm-5")
+        }
+
+        // 2c. 两端 4011 失败：按账号×模型冷却 15 分钟（不影响同账号其它模型）；后续成功会清除冷却
+        run {
+            val uid = "v5-model-cool"
+            CreditMonitor.clearModelCooldown(uid, "glm-5")
+            val bad = route(uid, agent = { _, _, cb -> cb(null, "agent:4011_denied") },
+                v5 = { _, _, cb -> cb(null, "agent:4011_denied") })
+            check(bad.err == "agent:4011_denied" && CreditMonitor.isModelCooled(uid, "glm-5") &&
+                !CreditMonitor.isModelCooled(uid, "other-model") &&
+                isModelDeniedError("agent:4011") && isModelDeniedError("agent:4011_denied") &&
+                !isModelDeniedError("agent:access_rejected") && !isModelDeniedError(null)) {
+                "自检失败：4011 最终失败应写账号×模型冷却且模型隔离"
+            }
+            val ok = route(uid, agent = { _, _, cb -> cb(null, "agent:empty") },
+                v5 = { _, out, cb -> v5Ok(out, cb) })
+            check(ok.err == null && !CreditMonitor.isModelCooled(uid, "glm-5")) {
+                "自检失败：账号×模型后续成功后应清除 4011 冷却"
+            }
         }
 
         // 3. 两端都失败：最终错误码与单次错误帧，绝不回旧直连；4011 分类为 FAIL_FAST（不冷却号不换号）
@@ -2602,6 +2634,10 @@ object TraeUpstream {
         "agent:content_security" -> "content_filter"
         else -> "upstream_error"
     }
+
+    /** 账号×模型粒度的 4011 拒访（含 U002 access_rejected 归类的 4011_denied）。 */
+    internal fun isModelDeniedError(err: String?): Boolean =
+        err == "agent:4011" || err == "agent:4011_denied"
 
     internal fun soloErrorMessage(err: String?): String = when (err) {
         null -> "上游请求失败，请稍后重试"

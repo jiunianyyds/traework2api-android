@@ -70,7 +70,7 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
      * 只在**未输出任何字节**时才会被调用 —— 已经在流里的半截回答无法撤回，换号也补不回来。
      */
     @Volatile
-    var failoverProvider: ((failedUid: String, err: String) -> TraeAuthStore.Cred?)? = null
+    var failoverProvider: ((failedUid: String, err: String, model: String) -> TraeAuthStore.Cred?)? = null
 
     /**
      * 当前可用于聊天的账号数（排除冷却中的）。用来决定本次请求的每账号并发上限：
@@ -89,7 +89,7 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
      * 返回的凭证只用于本次请求（不切 active、不持久化）。
      */
     @Volatile
-    var accountChooser: ((current: TraeAuthStore.Cred, limit: Int) -> TraeAuthStore.Cred?)? = null
+    var accountChooser: ((current: TraeAuthStore.Cred, limit: Int, model: String) -> TraeAuthStore.Cred?)? = null
 
     /**
      * 换号重试**也没救活**时回调，参数是**原来那个** uid：把当前账号切回去。
@@ -1034,6 +1034,16 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
         val wantsStream = src.optBoolean("stream", false)
         val prepared = TraeUpstream.prepareBody(src)
         val model = prepared.optString("model", "")
+        // 同设备/同网络风控熔断：2 分钟内 >=2 个不同账号最终 4011/403 时，本地先暂停转发 5 分钟，
+        // 不再拿其它账号继续撞上游。只在实际转发入口判断（自检/其它端点不受影响）。
+        val riskMs = CreditMonitor.ipRiskRemainingMs()
+        if (riskMs > 0) {
+            val mins = ((riskMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+            android.util.Log.w(TAG, "同网络多账号拒访熔断中，剩余约 ${mins} 分钟，拒绝转发 $model")
+            writeJson(out, 429, openAIError("rate_limit",
+                "同设备/网络下多个账号连续被上游拒绝，已暂停转发约 ${mins} 分钟，请稍后重试"))
+            return
+        }
         // 看门狗：客户端不读数据时 write 永久阻塞占死 conn 线程（真机实测：
         // vivo + 手机端 agent 客户端，长回复 118KB 堆在 send-q），线程耗尽后网关
         // 对所有客户端静默死亡。到点 close socket 让阻塞的 write 抛异常逃出。
@@ -1081,7 +1091,7 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
         while (true) {
             // 多账号优先用空闲账号：当前号没有空闲槽位时，换一个有空槽/排队更少的号来跑本次请求。
             // 只在本次请求内临时使用，不切 active，避免把用户选中的账号来回翻。
-            val alt = try { accountChooser?.invoke(cur, concurrencyLimit) } catch (e: Exception) {
+            val alt = try { accountChooser?.invoke(cur, concurrencyLimit, model) } catch (e: Exception) {
                 android.util.Log.w(TAG, "选空闲账号失败: ${e.javaClass.simpleName}: ${e.message}")
                 null
             }
@@ -1126,7 +1136,7 @@ class LocalFakeServer(initialApiKey: String, bindLan: Boolean = false) {
 
             // 换号条件：这次没成功 + 错误值得换 + 还没换过 + 确实有别的账号
             val next = if (!streaming && err != null && attempt == 0 && retryableUpstreamError(err!!)) {
-                try { failoverProvider?.invoke(cur.uid, err!!) } catch (e: Exception) {
+                try { failoverProvider?.invoke(cur.uid, err!!, model) } catch (e: Exception) {
                     android.util.Log.w(TAG, "换号失败: ${e.javaClass.simpleName}: ${e.message}")
                     null
                 }?.takeIf { it.accessToken.isNotBlank() && it.uid != cur.uid }
